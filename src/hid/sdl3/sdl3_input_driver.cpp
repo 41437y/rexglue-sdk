@@ -11,6 +11,7 @@
 
 #include "hid/sdl3/sdl3_input_driver.h"
 
+#include <memory>
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -195,7 +196,13 @@ struct SDL3InputDriver::State {
   void OnButtonLocked(const SDL_Event& event);
   Controller* FindByInstance(SDL_JoystickID instance);
   Controller* FindByID(PadDeviceID id);
-  void Pump() const;
+  /**
+   * Asks the UI thread to pump SDL events, without waiting for it. Waiting here deadlocked: the
+   * input system calls the driver with its mutex held, and the UI thread takes that mutex too
+   * (ReleaseUIBlock when a menu closes). The events reach EventWatch either way.
+   */
+  static void Pump(const std::shared_ptr<State>& state);
+  std::atomic<bool> pump_posted{false};
 };
 
 bool SDL3InputDriver::State::EventWatch(void* userdata, SDL_Event* event) {
@@ -398,11 +405,21 @@ SDL3InputDriver::State::Controller* SDL3InputDriver::State::FindByID(PadDeviceID
   return nullptr;
 }
 
-void SDL3InputDriver::State::Pump() const {
-  if (!running || !events_up) {
+void SDL3InputDriver::State::Pump(const std::shared_ptr<State>& state) {
+  if (!state || !state->running || !state->events_up) {
     return;
   }
-  std::ignore = context->RunOnUIThread([] { SDL_PumpEvents(); });
+  if (state->pump_posted.exchange(true)) {
+    return;  // A pump is already queued.
+  }
+  state->context->PostToUIThread([weak = std::weak_ptr<State>(state)] {
+    if (auto locked = weak.lock()) {
+      locked->pump_posted = false;
+      if (locked->running && locked->events_up) {
+        SDL_PumpEvents();
+      }
+    }
+  });
 }
 
 SDL3InputDriver::SDL3InputDriver() : SettingOwner("hid.sdl") {}
@@ -508,7 +525,7 @@ u64 SDL3InputDriver::GetDeviceRevision() const {
   if (!state_) {
     return 0;
   }
-  state_->Pump();
+  State::Pump(state_);
   return state_->revision.load();
 }
 
@@ -517,7 +534,7 @@ void SDL3InputDriver::EnumerateDevices(std::vector<PadDevice>& out) {
   if (!state_ || !state_->gamepad_up) {
     return;
   }
-  state_->Pump();
+  State::Pump(state_);
   auto guard = state_->DrainAndLock();
   for (const State::Controller& controller : state_->controllers) {
     SDL_Gamepad* sdl = controller.sdl;
@@ -541,7 +558,7 @@ Result<PadState> SDL3InputDriver::GetDeviceState(PadDeviceID id) {
   if (!state_ || !state_->gamepad_up) {
     return std::unexpected(NotConnected());
   }
-  state_->Pump();
+  State::Pump(state_);
   auto guard = state_->DrainAndLock();
   const State::Controller* controller = state_->FindByID(id);
   if (!controller) {
@@ -566,7 +583,7 @@ Result<PadCapabilities> SDL3InputDriver::GetDeviceCapabilities(PadDeviceID id) {
   if (!state_ || !state_->gamepad_up) {
     return std::unexpected(NotConnected());
   }
-  state_->Pump();
+  State::Pump(state_);
   auto guard = state_->DrainAndLock();
   const State::Controller* controller = state_->FindByID(id);
   if (!controller) {
@@ -615,7 +632,7 @@ Result<void> SDL3InputDriver::SetDeviceVibration(PadDeviceID id, const PadVibrat
   if (!state_ || !state_->gamepad_up) {
     return std::unexpected(NotConnected());
   }
-  state_->Pump();
+  State::Pump(state_);
   auto guard = state_->DrainAndLock();
   const State::Controller* controller = state_->FindByID(id);
   if (!controller) {
