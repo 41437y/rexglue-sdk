@@ -170,7 +170,9 @@ bool UISystem::RunSynchronous(MoveOnlyFunction<void()> fn) {
   shared->fn = std::move(fn);
   {
     std::lock_guard lock(s.post_mutex);
-    if (s.stopped.load()) {
+    // Once the stop begins the UI thread runs the shutdown and no longer serves posts: a caller
+    // that waited would hang the shutdown if the UI thread then joins its thread.
+    if (s.stopped.load() || s.stopping.load()) {
       return false;
     }
     ++s.sync_calls;
@@ -424,7 +426,14 @@ void UISystem::BeginStop() {
   if (!s.started.load()) {
     return;
   }
-  s.stopping = true;
+  {
+    std::lock_guard lock(s.post_mutex);
+    s.stopping = true;
+  }
+  // Serve the synchronous calls queued before the stop, so their threads can be joined.
+  if (s.IsUIThread()) {
+    s.ExecutePosts();
+  }
   s.DestroyPrompts();
 }
 
