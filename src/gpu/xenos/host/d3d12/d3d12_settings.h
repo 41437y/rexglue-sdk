@@ -65,8 +65,8 @@ class D3D12Settings : public SettingOwner {
               "DLSS. Turns on temporal_jitter");
   REX_SETTING(std::string, dlss_status, "",
               "Written by the driver, for menus: available, needs_driver (DLSS needs a newer "
-              "NVIDIA driver), unavailable (not an NVIDIA RTX GPU) or not_built (the build has no "
-              "DLSS)",
+              "NVIDIA driver), not_installed (nvngx_dlss.dll is not next to the executable), "
+              "unavailable (not an NVIDIA RTX GPU) or not_built (the build has no DLSS)",
               kNoSave);
   REX_SETTING(std::string, dlss_after_pixel_shader, "",
               "Microcode hash (16 hex digits) of the pixel shader of the guest draw after which "

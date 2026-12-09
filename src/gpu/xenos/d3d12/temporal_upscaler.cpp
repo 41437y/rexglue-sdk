@@ -310,9 +310,16 @@ bool TemporalUpscaler::InitializeNgx() {
   result = NVSDK_NGX_Parameter_GetI(ngx_parameters_,
                                     NVSDK_NGX_Parameter_SuperSampling_Available, &available);
   if (NgxFailed(result) || !available) {
-    REXGPU_WARN("DLSS: not available on this GPU{}",
-                needs_driver ? ", the NVIDIA driver needs an update" : "");
-    ngx_status_ = needs_driver ? "needs_driver" : "unavailable";
+    // NGX finds nvngx_dlss.dll next to the executable: without it, no GPU offers DLSS.
+    wchar_t exe_path[MAX_PATH] = {};
+    DWORD exe_path_length = GetModuleFileNameW(nullptr, exe_path, MAX_PATH);
+    std::wstring dll_path(exe_path, exe_path_length);
+    dll_path = dll_path.substr(0, dll_path.find_last_of(L"\\/") + 1) + L"nvngx_dlss.dll";
+    const bool dll_present = GetFileAttributesW(dll_path.c_str()) != INVALID_FILE_ATTRIBUTES;
+    REXGPU_WARN("DLSS: not available on this GPU{}{}",
+                needs_driver ? ", the NVIDIA driver needs an update" : "",
+                dll_present ? "" : " (nvngx_dlss.dll is not next to the executable)");
+    ngx_status_ = !dll_present ? "not_installed" : (needs_driver ? "needs_driver" : "unavailable");
     NVSDK_NGX_D3D12_DestroyParameters(ngx_parameters_);
     ngx_parameters_ = nullptr;
     NVSDK_NGX_D3D12_Shutdown1(device);
