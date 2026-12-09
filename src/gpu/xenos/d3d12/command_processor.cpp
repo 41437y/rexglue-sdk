@@ -3642,6 +3642,9 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
   current_draw_jitter_ndc_[1] = 0.0f;
   if ((temporal_jitter_[0] != 0.0f || temporal_jitter_[1] != 0.0f) &&
       !current_draw_jitter_excluded_ && normalized_depth_control.z_enable &&
+      // Geometry already in screen space (clipping off), such as the points of the occlusion
+      // queries that light glows and lens flares depend on: shifting them turns glows on and off.
+      !register_file_->Get<xenos::reg::PA_CL_CLIP_CNTL>().clip_disable &&
       (!GetD3D12Settings().temporal_jitter_msaa_only.Get() ||
        register_file_->Get<xenos::reg::RB_SURFACE_INFO>().msaa_samples != xenos::MSAASamples::k1X) &&
       viewport_info.xy_extent[0] &&
