@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <vector>
 
 #include <rex/assert.h>
@@ -33,6 +34,18 @@ class DeferredCommandList {
 
   void Reset();
   void Execute(ID3D12GraphicsCommandList* command_list, ID3D12GraphicsCommandList1* command_list_1);
+
+  /**
+   * Runs code that records into the real command list when the deferred commands are executed,
+   * for libraries such as NVIDIA NGX that take an ID3D12GraphicsCommandList. The code may change
+   * any state of the command list: the caller must have the command processor forget its bindings.
+   */
+  void ExecuteCallback(std::function<void(ID3D12GraphicsCommandList*)> callback) {
+    auto& args =
+        *reinterpret_cast<size_t*>(WriteCommand(Command::kExecuteCallback, sizeof(size_t)));
+    args = callbacks_.size();
+    callbacks_.push_back(std::move(callback));
+  }
 
   D3D12_RECT* ClearDepthStencilViewAllocatedRects(D3D12_CPU_DESCRIPTOR_HANDLE depth_stencil_view,
                                                   D3D12_CLEAR_FLAGS clear_flags, FLOAT depth,
@@ -509,6 +522,7 @@ class DeferredCommandList {
     kBeginDebugMarker,
     kEndDebugMarker,
     kInsertDebugMarker,
+    kExecuteCallback,
   };
 
   using Stream = gpu::DeferredStream<Command>;
@@ -656,6 +670,7 @@ class DeferredCommandList {
 
   /** uintmax_t gives all structures uint64_t and pointer alignment. */
   Stream command_stream_;
+  std::vector<std::function<void(ID3D12GraphicsCommandList*)>> callbacks_;
 };
 
 }  // namespace rex::gpu::d3d12

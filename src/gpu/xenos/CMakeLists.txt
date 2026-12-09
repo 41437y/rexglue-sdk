@@ -67,6 +67,7 @@ if (REXGLUE_GPU_D3D12)
       d3d12/texture_cache.cpp
       d3d12/deferred_command_list.cpp
       d3d12/pipeline_cache.cpp
+      d3d12/temporal_upscaler.cpp
   )
 endif ()
 
@@ -203,6 +204,25 @@ if (REXGLUE_GPU_D3D12)
     ${REXGPU_XENOS_D3D12_ALL}
   )
   target_compile_definitions(rexgpu-xenos-d3d12 PRIVATE REX_GPU_XENOS_STATIC)
+  # NVIDIA DLSS: the SDK (https://github.com/NVIDIA/DLSS) is under NVIDIA's own license, so it is
+  # not part of this repository. Point REXGLUE_DLSS_SDK_DIR at a copy to build DLSS support, and
+  # ship lib/Windows_x86_64/rel/nvngx_dlss.dll next to the executable.
+  if (REXGLUE_DLSS_SDK_DIR)
+    set(_rex_dlss_lib_dir "${REXGLUE_DLSS_SDK_DIR}/lib/Windows_x86_64/x64")
+    if (NOT EXISTS "${REXGLUE_DLSS_SDK_DIR}/include/nvsdk_ngx_helpers.h"
+        OR NOT EXISTS "${_rex_dlss_lib_dir}/nvsdk_ngx_d.lib"
+    )
+      message(FATAL_ERROR "REXGLUE_DLSS_SDK_DIR (${REXGLUE_DLSS_SDK_DIR}) is not the NVIDIA DLSS "
+                          "SDK: include/nvsdk_ngx_helpers.h or lib/Windows_x86_64/x64 is missing"
+      )
+    endif ()
+    message(STATUS "ReXGlue: NVIDIA DLSS support from ${REXGLUE_DLSS_SDK_DIR}")
+    target_compile_definitions(rexgpu-xenos-d3d12 PRIVATE REX_GPU_HAS_DLSS=1)
+    target_include_directories(rexgpu-xenos-d3d12 SYSTEM PRIVATE "${REXGLUE_DLSS_SDK_DIR}/include")
+    target_link_libraries(
+      rexgpu-xenos-d3d12 PRIVATE "$<IF:$<CONFIG:Debug>,${_rex_dlss_lib_dir}/nvsdk_ngx_d_dbg.lib,${_rex_dlss_lib_dir}/nvsdk_ngx_d.lib>"
+    )
+  endif ()
   target_link_libraries(
     rexgpu-xenos-d3d12
     PRIVATE rexgpu-xenos-base

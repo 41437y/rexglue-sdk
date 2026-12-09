@@ -717,6 +717,30 @@ void D3D12TextureCache::RequestTextures(u32 used_texture_mask) {
   }
 }
 
+ID3D12Resource* D3D12TextureCache::RequestActiveTexture(u32 fetch_constant_index,
+                                                       D3D12_RESOURCE_STATES state,
+                                                       u32& width_out, u32& height_out) {
+  width_out = 0;
+  height_out = 0;
+  if (fetch_constant_index >= 32) {
+    return nullptr;
+  }
+  const TextureBinding* binding = GetValidTextureBinding(fetch_constant_index);
+  if (!binding || !binding->texture) {
+    return nullptr;
+  }
+  auto& texture = *static_cast<D3D12Texture*>(binding->texture);
+  ID3D12Resource* resource = texture.GetResource();
+  if (!resource) {
+    return nullptr;
+  }
+  const TextureKey& key = texture.GetKey();
+  width_out = key.GetWidth() * (key.scaled_resolve ? GetDrawResolutionScaleX() : 1);
+  height_out = key.GetHeight() * (key.scaled_resolve ? GetDrawResolutionScaleY() : 1);
+  command_processor_.PushTransitionBarrier(resource, texture.SetResourceState(state), state);
+  return resource;
+}
+
 bool D3D12TextureCache::IsActiveTextureSRVKeysUpToDate(
     const TextureSRVKey* keys, const D3D12Shader::TextureBinding* host_shader_bindings,
     size_t host_shader_binding_count) const {

@@ -25,6 +25,7 @@ DeferredCommandList::DeferredCommandList(const D3D12CommandProcessor& command_pr
 
 void DeferredCommandList::Reset() {
   command_stream_.Clear();
+  callbacks_.clear();
 }
 
 void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
@@ -275,6 +276,14 @@ void DeferredCommandList::Execute(ID3D12GraphicsCommandList* command_list,
       } break;
       case Command::kEndDebugMarker: {
         command_list->EndEvent();
+      } break;
+      case Command::kExecuteCallback: {
+        size_t index = *reinterpret_cast<const size_t*>(stream);
+        if (index < callbacks_.size() && callbacks_[index]) {
+          callbacks_[index](command_list);
+        }
+        // The callback may have bound another pipeline.
+        current_pipeline_state = nullptr;
       } break;
       case Command::kInsertDebugMarker: {
         auto& args = *reinterpret_cast<const DebugMarkerHeader*>(stream);

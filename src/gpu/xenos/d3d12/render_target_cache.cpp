@@ -958,6 +958,24 @@ void D3D12RenderTargetCache::CompletedSubmissionUpdated() {
   }
 }
 
+ID3D12Resource* D3D12RenderTargetCache::RequestLastDrawColorRenderTarget(
+    u32 rt_index, D3D12_RESOURCE_STATES state) {
+  if (GetPath() != Path::kHostRenderTargets || rt_index >= xenos::kMaxColorRenderTargets) {
+    return nullptr;
+  }
+  RenderTarget* render_target = GetLastUpdateAccumulatedRenderTargets()[1 + rt_index];
+  if (!render_target) {
+    return nullptr;
+  }
+  auto& d3d12_rt = *static_cast<D3D12RenderTarget*>(render_target);
+  if (d3d12_rt.GetKey().is_depth) {
+    return nullptr;
+  }
+  command_processor_.PushTransitionBarrier(d3d12_rt.GetResource(),
+                                           d3d12_rt.SetResourceState(state), state);
+  return d3d12_rt.GetResource();
+}
+
 void D3D12RenderTargetCache::BeginSubmission() {
   InvalidateCommandListRenderTargets();
   // ExecuteCommandLists is a full UAV barrier.

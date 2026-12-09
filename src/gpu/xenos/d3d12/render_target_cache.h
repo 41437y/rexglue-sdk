@@ -67,6 +67,13 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
     are_current_command_list_render_targets_valid_ = false;
   }
 
+  /**
+   * Host resource of a color render target of the last draw, for a pass of the host such as a
+   * temporal upscaler, with the transition to state pushed. Null off the host render target path
+   * or when nothing was bound there.
+   */
+  ID3D12Resource* RequestLastDrawColorRenderTarget(u32 rt_index, D3D12_RESOURCE_STATES state);
+
   bool IsMSAA2xSupported() const { return msaa_2x_supported_; }
 
   void WriteEDRAMRawSRVDescriptor(D3D12_CPU_DESCRIPTOR_HANDLE handle);

@@ -96,6 +96,14 @@ class D3D12TextureCache final : public TextureCache {
   void EndFrame();
 
   /**
+   * Host texture bound to a fetch constant for the last draw, for a pass of the host such as a
+   * temporal upscaler. Pushes the transition to state and gives the size of the guest image in
+   * host pixels. Null when the fetch constant has no texture.
+   */
+  ID3D12Resource* RequestActiveTexture(u32 fetch_constant_index, D3D12_RESOURCE_STATES state,
+                                       u32& width_out, u32& height_out);
+
+  /**
    * Creates and untiles the textures shaders need. May bind compute pipelines, so it must run
    * before the drawing pipeline is bound.
    *

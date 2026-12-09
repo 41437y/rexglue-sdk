@@ -50,6 +50,9 @@ option(REXGLUE_ENABLE_SANITIZERS "Enable UndefinedBehaviorSanitizer" OFF)
 option(REXGLUE_ENABLE_TSAN "Enable ThreadSanitizer" OFF)
 option(REXGLUE_ENABLE_TRACY "Enable Tracy profiler integration" ON)
 option(REXGLUE_ENABLE_PERF_COUNTERS "Enable lightweight perf counter registry and overlay" ON)
+set(REXGLUE_DLSS_SDK_DIR "" CACHE PATH
+    "NVIDIA DLSS SDK folder (include/, lib/) to build DLSS support, empty to build without"
+)
 option(REXGLUE_VERIFY_HEADERS "Create the CMake targets that compile each public header alone" OFF)
 
 if (WIN32)

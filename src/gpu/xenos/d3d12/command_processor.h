@@ -32,6 +32,7 @@
 #include "gpu/xenos/d3d12/primitive_processor.h"
 #include "gpu/xenos/d3d12/render_target_cache.h"
 #include "gpu/xenos/d3d12/shared_memory.h"
+#include "gpu/xenos/d3d12/temporal_upscaler.h"
 #include "gpu/xenos/d3d12/texture_cache.h"
 #include "gpu/xenos/pipeline/shader/dxbc.h"
 #include "gpu/xenos/pipeline/shader/dxbc_translator.h"
@@ -49,6 +50,19 @@ namespace rex::gpu::d3d12 {
 
 class D3D12CommandProcessor : public CommandProcessor {
  public:
+  /** Sub-pixel offset of the scene draws this guest frame, in host pixels, x right and y down. */
+  void GetTemporalJitter(f32& x_out, f32& y_out) const {
+    x_out = temporal_jitter_[0];
+    y_out = temporal_jitter_[1];
+  }
+  /**
+   * Forgets the bindings of the command list after a callback of the deferred command list
+   * (DeferredCommandList::ExecuteCallback), which may have changed any of them.
+   */
+  void InvalidateCommandListStateAfterCallback();
+  /** Waits until the GPU has finished the submissions before the current one. */
+  void AwaitPreviousSubmissions() { CheckSubmissionFence(submission_current_ - 1); }
+
   /** True while gpu.d3d12.trace_memory_in_frames logs resolves, texture loads and uploads. */
   bool IsMemoryTraceActive() const { return memory_trace_frames_left_ > 0; }
   /** Logs the draw group in progress of the memory trace, before a resolve or a frame end. */
@@ -573,6 +587,9 @@ class D3D12CommandProcessor : public CommandProcessor {
   std::unique_ptr<PipelineCache> pipeline_cache_;
 
   std::unique_ptr<D3D12TextureCache> texture_cache_;
+
+  /** NVIDIA DLSS after a chosen guest draw (gpu.d3d12.dlss settings). */
+  std::unique_ptr<TemporalUpscaler> temporal_upscaler_;
 
   /**
    * Bytes 0x0 to 0x3FF hold the 256 entry gamma ramp table as B10G10R10X2, read as R10G10B10X2

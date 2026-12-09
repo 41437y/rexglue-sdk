@@ -1129,6 +1129,9 @@ bool D3D12CommandProcessor::SetupContext() {
     REXGPU_FAIL(false, "Failed to initialize the texture cache");
   }
 
+  temporal_upscaler_ =
+      std::make_unique<TemporalUpscaler>(*this, *render_target_cache_, *texture_cache_);
+
   pipeline_cache_ = std::make_unique<PipelineCache>(*this, *register_file_, *render_target_cache_,
                                                     bindless_resources_used_);
   if (!pipeline_cache_->Initialize()) {
@@ -1601,6 +1604,11 @@ void D3D12CommandProcessor::ShutdownContext() {
   gamma_ramp_upload_buffer_.Reset();
   gamma_ramp_buffer_.Reset();
 
+  if (temporal_upscaler_) {
+    temporal_upscaler_->Shutdown();
+    temporal_upscaler_.reset();
+  }
+
   texture_cache_.reset();
 
   pipeline_cache_.reset();
@@ -1828,6 +1836,26 @@ void D3D12CommandProcessor::UpdateRenderDocGuestFrameCapture() {
   }
 }
 
+void D3D12CommandProcessor::InvalidateCommandListStateAfterCallback() {
+  ff_viewport_update_needed_ = true;
+  ff_scissor_update_needed_ = true;
+  ff_blend_factor_update_needed_ = true;
+  ff_stencil_ref_update_needed_ = true;
+  viewport_cache_valid_ = false;
+  current_guest_pipeline_ = nullptr;
+  current_external_pipeline_ = nullptr;
+  current_graphics_root_signature_ = nullptr;
+  current_graphics_root_up_to_date_ = 0;
+  if (bindless_resources_used_) {
+    deferred_command_list_.SetDescriptorHeaps(view_bindless_heap_, sampler_bindless_heap_current_);
+  } else {
+    view_bindful_heap_current_ = nullptr;
+    sampler_bindful_heap_current_ = nullptr;
+  }
+  primitive_topology_ = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
+  render_target_cache_->InvalidateCommandListRenderTargets();
+}
+
 void D3D12CommandProcessor::FlushMemoryTraceDrawGroup() {
   if (memory_trace_group_draws_ != 0) {
     REXGPU_INFO("Trace: {} draw(s) {}", memory_trace_group_draws_, memory_trace_group_);
@@ -1965,7 +1993,7 @@ f32 HaltonSequence(u32 index, u32 base) {
 }  // namespace
 
 void D3D12CommandProcessor::AdvanceTemporalJitter() {
-  if (!GetD3D12Settings().temporal_jitter.Get()) {
+  if (!GetD3D12Settings().temporal_jitter.Get() && GetD3D12Settings().dlss.Get() == "off") {
     temporal_jitter_[0] = 0.0f;
     temporal_jitter_[1] = 0.0f;
     temporal_jitter_index_ = 0;
@@ -1987,6 +2015,9 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
 
   UpdateRenderDocGuestFrameCapture();
   UpdateMemoryTrace();
+  if (temporal_upscaler_) {
+    temporal_upscaler_->OnSwap();
+  }
   AdvanceTemporalJitter();
 
   if (!graphics_system_)
@@ -2736,6 +2767,10 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
     if (scratch_index_buffer != nullptr) {
       ReleaseScratchGPUBuffer(scratch_index_buffer, D3D12_RESOURCE_STATE_INDEX_BUFFER);
     }
+  }
+
+  if (temporal_upscaler_) {
+    temporal_upscaler_->OnDraw(pixel_shader);
   }
 
   if (memexport_used) {

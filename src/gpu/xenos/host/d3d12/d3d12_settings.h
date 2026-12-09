@@ -45,6 +45,28 @@ class D3D12Settings : public SettingOwner {
               "guest memory during two guest frames, to find where a texture comes from. Each new "
               "value arms one trace, 0 does nothing",
               Range{0, 100000}, kNoSave);
+  REX_SETTING(std::string, dlss, "off",
+              "NVIDIA DLSS on the image of the draw named by dlss_after_pixel_shader: off, or dlaa "
+              "(anti-aliasing at the render resolution). Needs an NVIDIA RTX GPU and a build with "
+              "DLSS. Turns on temporal_jitter");
+  REX_SETTING(std::string, dlss_after_pixel_shader, "",
+              "Microcode hash (16 hex digits) of the pixel shader of the guest draw after which "
+              "DLSS runs, on its first color render target, once per guest frame");
+  REX_SETTING(i32, dlss_depth_fetch, -1,
+              "Texture fetch constant of that draw that holds the scene depth", Range{-1, 31});
+  REX_SETTING(i32, dlss_motion_fetch, -1,
+              "Texture fetch constant of that draw that holds the motion vectors", Range{-1, 31});
+  REX_SETTING(bool, dlss_motion_swap_xy, false,
+              "The motion vector texture holds the vertical motion in its first channel");
+  REX_SETTING(f64, dlss_motion_bias, 0.0, "Value of a still pixel in the motion vector texture");
+  REX_SETTING(f64, dlss_motion_scale_x, 1.0,
+              "Horizontal pixels of motion toward the previous frame per unit of the texture above "
+              "dlss_motion_bias, at the unscaled resolution");
+  REX_SETTING(f64, dlss_motion_scale_y, 1.0,
+              "Vertical pixels (down) of motion toward the previous frame per unit of the texture "
+              "above dlss_motion_bias, at the unscaled resolution");
+  REX_SETTING(bool, dlss_depth_inverted, false, "The depth is 1 near and 0 far");
+  REX_SETTING(bool, dlss_jitter_negate, false, "Pass the opposite of the jitter to DLSS");
   REX_SETTING(std::string, trace_shader_constants, "",
               "Shader microcode hashes (16 hex digits, separated by commas) whose float constants "
               "the memory trace logs, once per draw group");
