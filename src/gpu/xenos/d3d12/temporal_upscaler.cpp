@@ -116,6 +116,13 @@ bool ParseHash(const std::string& text, u64& hash_out) {
          format == DXGI_FORMAT_R16G16B16A16_TYPELESS;
 }
 
+#if REX_GPU_HAS_DLSS
+/** NVSDK_NGX_FAILED without its signed and unsigned comparison. */
+bool NgxFailed(NVSDK_NGX_Result result) {
+  return (static_cast<u32>(result) & 0xFFF00000u) == static_cast<u32>(NVSDK_NGX_Result_Fail);
+}
+#endif
+
 }  // namespace
 
 TemporalUpscaler::TemporalUpscaler(D3D12CommandProcessor& command_processor,
@@ -274,13 +281,13 @@ bool TemporalUpscaler::InitializeNgx() {
   // NGX writes its logs there and looks for nvngx_dlss.dll next to the executable.
   NVSDK_NGX_Result result = NVSDK_NGX_D3D12_Init_with_ProjectID(
       "c2c0a8f6-5a1e-4c4b-9d0e-726578676c75", NVSDK_NGX_ENGINE_TYPE_CUSTOM, "0.13", L".", device);
-  if (NVSDK_NGX_FAILED(result)) {
+  if (NgxFailed(result)) {
     REXGPU_WARN("DLSS: NGX is not available (0x{:08X}): not an NVIDIA GPU, or the driver is old",
                 static_cast<u32>(result));
     return false;
   }
   result = NVSDK_NGX_D3D12_GetCapabilityParameters(&ngx_parameters_);
-  if (NVSDK_NGX_FAILED(result) || !ngx_parameters_) {
+  if (NgxFailed(result) || !ngx_parameters_) {
     REXGPU_WARN("DLSS: NGX capability parameters are not available (0x{:08X})",
                 static_cast<u32>(result));
     NVSDK_NGX_D3D12_Shutdown1(device);
@@ -293,7 +300,7 @@ bool TemporalUpscaler::InitializeNgx() {
   int available = 0;
   result = NVSDK_NGX_Parameter_GetI(ngx_parameters_,
                                     NVSDK_NGX_Parameter_SuperSampling_Available, &available);
-  if (NVSDK_NGX_FAILED(result) || !available) {
+  if (NgxFailed(result) || !available) {
     REXGPU_WARN("DLSS: not available on this GPU{}",
                 needs_driver ? ", the NVIDIA driver needs an update" : "");
     NVSDK_NGX_D3D12_DestroyParameters(ngx_parameters_);
@@ -513,7 +520,7 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
       create_params.InFeatureCreateFlags = static_cast<int>(flags);
       NVSDK_NGX_Result result = NGX_D3D12_CREATE_DLSS_EXT(d3d_command_list, 1, 1, &dlss_feature_,
                                                           ngx_parameters_, &create_params);
-      if (NVSDK_NGX_FAILED(result)) {
+      if (NgxFailed(result)) {
         dlss_feature_ = nullptr;
         if (!dlss_feature_failed_) {
           dlss_feature_failed_ = true;
@@ -544,7 +551,7 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
     eval_params.InMVScaleY = 1.0f;
     NVSDK_NGX_Result result =
         NGX_D3D12_EVALUATE_DLSS_EXT(d3d_command_list, dlss_feature_, ngx_parameters_, &eval_params);
-    if (NVSDK_NGX_FAILED(result) && !dlss_feature_failed_) {
+    if (NgxFailed(result) && !dlss_feature_failed_) {
       dlss_feature_failed_ = true;
       REXGPU_ERROR("DLSS: evaluation failed (0x{:08X})", static_cast<u32>(result));
     }
