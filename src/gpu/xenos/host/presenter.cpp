@@ -367,6 +367,27 @@ bool Presenter::InitializeCommonSurfaceIndependent() {
     std::lock_guard<std::mutex> config_lock(guest_output_paint_config_mutex_);
     guest_output_paint_config_ = BuildGuestOutputPaintConfig(driver_);
   }
+  {
+    // The settings are owned by the driver, which outlives the presenter.
+    auto& settings = const_cast<XenosGraphicsDriverBase&>(driver_);
+    auto refresh = [this] {
+      GuestOutputPaintConfig config = BuildGuestOutputPaintConfig(driver_);
+      std::lock_guard<std::mutex> config_lock(guest_output_paint_config_mutex_);
+      guest_output_paint_config_ = config;
+    };
+    guest_output_paint_config_watches_.push_back(
+        settings.present_effect.OnChange([refresh](const std::string&) { refresh(); }));
+    guest_output_paint_config_watches_.push_back(
+        settings.present_cas_sharpness.OnChange([refresh](const f64&) { refresh(); }));
+    guest_output_paint_config_watches_.push_back(
+        settings.present_fsr_max_passes.OnChange([refresh](const i32&) { refresh(); }));
+    guest_output_paint_config_watches_.push_back(
+        settings.present_fsr_sharpness_reduction.OnChange([refresh](const f64&) { refresh(); }));
+    guest_output_paint_config_watches_.push_back(
+        settings.present_dither.OnChange([refresh](const bool&) { refresh(); }));
+    guest_output_paint_config_watches_.push_back(
+        settings.present_allow_overscan_cutoff.OnChange([refresh](const bool&) { refresh(); }));
+  }
 
 #if REX_PLATFORM_WIN32
   dxgi_ui_tick_thread_ =

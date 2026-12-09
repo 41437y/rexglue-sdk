@@ -51,7 +51,7 @@ class REX_HID_API InputSettings final : public SettingOwner {
  * one when nothing else is present. Without input capture only the keyboard and mouse source reads
  * neutral, and AcquireUIBlock makes every user neutral. Any thread.
  */
-REX_DECLARE_INTERFACE(IInputSystem, 8)
+REX_DECLARE_INTERFACE(IInputSystem, 9)
   static constexpr u32 kMaxUsers = 4;
 
   /** The user value for GetKeystroke that takes a keystroke from any user. */
@@ -71,6 +71,16 @@ REX_DECLARE_INTERFACE(IInputSystem, 8)
    * @return The reading, or kNotFound when no pad is assigned to the user.
    */
   [[nodiscard]] virtual Result<PadReading> GetState(u32 user) = 0;
+
+  /**
+   * Reads a user's pad for a UI that holds the UI block, such as a menu driven by the pad. Unlike
+   * GetState the reading is not neutral while the block is held. Call it only while holding the
+   * block: outside it, it would take the presses the title reads with TakePadPresses.
+   *
+   * @param user Slot 0 to 3.
+   * @return The state, or kNotFound when no pad is assigned to the user.
+   */
+  [[nodiscard]] virtual Result<PadState> GetUIState(u32 user) = 0;
 
   /**
    * Returns the pad buttons that went down since the last call, and clears them. A press and

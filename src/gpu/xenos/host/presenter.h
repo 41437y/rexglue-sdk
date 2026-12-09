@@ -741,6 +741,11 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
   std::mutex guest_output_paint_config_mutex_;
   /** Writable by the UI thread, read only for the guest output thread. */
   GuestOutputPaintConfig guest_output_paint_config_;
+  /**
+   * Rebuild guest_output_paint_config_ when a present setting changes, so effects apply without a
+   * restart. Declared after the config so they are released first.
+   */
+  std::vector<rex::ScopeGuard> guest_output_paint_config_watches_;
 
   static_assert(kGuestOutputMailboxSize == 3);
   /**
