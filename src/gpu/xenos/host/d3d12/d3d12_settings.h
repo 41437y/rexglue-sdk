@@ -67,6 +67,12 @@ class D3D12Settings : public SettingOwner {
               "above dlss_motion_bias, at the unscaled resolution");
   REX_SETTING(bool, dlss_depth_inverted, false, "The depth is 1 near and 0 far");
   REX_SETTING(bool, dlss_jitter_negate, false, "Pass the opposite of the jitter to DLSS");
+  REX_SETTING(f64, dlss_jitter_scale_x, 1.0,
+              "Factor of the horizontal jitter passed to DLSS (after dlss_jitter_negate), to match "
+              "its sign convention", Range{-4.0, 4.0});
+  REX_SETTING(f64, dlss_jitter_scale_y, 1.0,
+              "Factor of the vertical jitter passed to DLSS (after dlss_jitter_negate), to match "
+              "its sign convention", Range{-4.0, 4.0});
   REX_SETTING(std::string, trace_shader_constants, "",
               "Shader microcode hashes (16 hex digits, separated by commas) whose float constants "
               "the memory trace logs, once per draw group");

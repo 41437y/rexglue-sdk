@@ -505,6 +505,8 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
     jitter_x = -jitter_x;
     jitter_y = -jitter_y;
   }
+  jitter_x *= f32(settings.dlss_jitter_scale_x.Get());
+  jitter_y *= f32(settings.dlss_jitter_scale_y.Get());
   ++stats_evaluations_;
   stats_resets_ += reset ? 1 : 0;
   if (stats_evaluations_ == 1) {
