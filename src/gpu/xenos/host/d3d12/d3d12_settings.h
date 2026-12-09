@@ -36,6 +36,12 @@ class D3D12Settings : public SettingOwner {
               "Narrowest guest viewport, in unscaled pixels, that counts as the main scene for "
               "temporal_jitter (shadow maps and reflections are smaller)",
               Range{1, 8192});
+  REX_SETTING(f64, temporal_jitter_fixed_x, 0.0,
+              "Diagnostic: shift the jittered draws by this many pixels to the right, every frame, "
+              "instead of the jitter sequence", Range{-16.0, 16.0}, kNoSave);
+  REX_SETTING(f64, temporal_jitter_fixed_y, 0.0,
+              "Diagnostic: shift the jittered draws by this many pixels down, every frame, instead "
+              "of the jitter sequence", Range{-16.0, 16.0}, kNoSave);
   REX_SETTING(bool, temporal_jitter_msaa_only, false,
               "Jitter only draws to multisampled render targets: for titles that render a depth "
               "pre-pass without MSAA, so that what is computed from that depth (shadows) does not "

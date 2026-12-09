@@ -2028,6 +2028,14 @@ bool D3D12CommandProcessor::IsDrawExcludedFromJitter(const D3D12Shader& vertex_s
 }
 
 void D3D12CommandProcessor::AdvanceTemporalJitter() {
+  const f32 fixed_x = f32(GetD3D12Settings().temporal_jitter_fixed_x.Get());
+  const f32 fixed_y = f32(GetD3D12Settings().temporal_jitter_fixed_y.Get());
+  if (fixed_x != 0.0f || fixed_y != 0.0f) {
+    // Diagnostic: a constant shift, to measure on screenshots where the image really moves.
+    temporal_jitter_[0] = fixed_x;
+    temporal_jitter_[1] = fixed_y;
+    return;
+  }
   if (!GetD3D12Settings().temporal_jitter.Get() && GetD3D12Settings().dlss.Get() == "off") {
     temporal_jitter_[0] = 0.0f;
     temporal_jitter_[1] = 0.0f;
