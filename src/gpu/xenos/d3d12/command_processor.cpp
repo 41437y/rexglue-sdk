@@ -3193,6 +3193,8 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
     deferred_command_list_.D3DCopyBufferRegion(rb.buffers[write_index], 0, shared_memory_buffer,
                                                written_address, written_length);
   }
+  rb.submission_written[write_index] = submission_current_;
+  rb.written_size[write_index] = written_length;
 
   ReadbackResolveMode readback_mode =
       GetReadbackResolveMode(GetD3D12Settings().readback_resolve.Get());
@@ -3207,7 +3209,8 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
 
   bool is_cache_miss = false;
   if (use_delayed_sync && (!rb.buffers[read_index] || written_length > rb.sizes[read_index] ||
-                           !rb.mapped_data[read_index])) {
+                           !rb.mapped_data[read_index] || !rb.submission_written[read_index] ||
+                           written_length > rb.written_size[read_index])) {
     is_cache_miss = true;
     read_index = write_index;
     if (!AwaitAllQueueOperationsCompletion()) {
@@ -3215,7 +3218,26 @@ bool D3D12CommandProcessor::IssueCopyReadbackResolvePath() {
     }
   }
 
+  // The other slot holds the previous resolve to this range, but its copy may still be running on
+  // the GPU, and when the title resolves the range more than once a frame, it may not even be
+  // submitted yet. Reading it then gave torn or older data (distant buildings drawn with a wrong
+  // lighting for a frame). A copy of an earlier submission is awaited, which is short. One of the
+  // current submission cannot be: guest memory keeps the last completed copy instead.
+  bool read_slot_pending = false;
+  if (use_delayed_sync && !is_cache_miss) {
+    u64 read_submission = rb.submission_written[read_index];
+    if (read_submission >= submission_current_) {
+      read_slot_pending = true;
+    } else {
+      CheckSubmissionFence(read_submission);
+      read_slot_pending = read_submission > submission_completed_;
+    }
+  }
+
   bool should_copy = (readback_mode == ReadbackResolveMode::kSome) ? is_cache_miss : true;
+  if (read_slot_pending) {
+    should_copy = false;
+  }
   if (should_copy && rb.buffers[read_index] && written_length <= rb.sizes[read_index] &&
       rb.mapped_data[read_index]) {
     u8* destination = GetPhysicalForWrite(physical_memory_, written_address, written_length);
