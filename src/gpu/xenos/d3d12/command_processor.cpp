@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
 #include <bit>
 #include <algorithm>
 #include <cstdarg>
@@ -3247,7 +3248,17 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
     command_allocator->Reset();
     command_list_->Reset(command_allocator, nullptr);
     deferred_command_list_.Execute(command_list_, command_list_1_);
-    command_list_->Close();
+    // A call with invalid arguments makes Close fail, and executing that list removes the device
+    // (DXGI_ERROR_INVALID_CALL). Report it here, where the submission is still known.
+    if (const HRESULT close_result = command_list_->Close(); FAILED(close_result)) {
+      static std::atomic<u32> close_failures{0};
+      if (close_failures.fetch_add(1, std::memory_order_relaxed) < 8) {
+        REXGPU_ERROR(
+            "Command list of submission {} failed to close, HRESULT 0x{:08X}: a call recorded in "
+            "it has invalid arguments (enable gpu.d3d12.debug for the details)",
+            submission_current_, static_cast<unsigned>(close_result));
+      }
+    }
     ID3D12CommandList* execute_command_lists[] = {command_list_};
     direct_queue->ExecuteCommandLists(1, execute_command_lists);
     command_allocator_writable_first_->last_usage_submission = submission_current_;

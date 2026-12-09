@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
 #include <cstdlib>
 
 #include <rex/assert.h>
@@ -21,6 +22,32 @@
 #include <malloc.h>
 
 namespace rex::gpu::d3d12 {
+
+namespace {
+
+void __stdcall D3D12DebugMessageCallback(D3D12_MESSAGE_CATEGORY category,
+                                         D3D12_MESSAGE_SEVERITY severity, D3D12_MESSAGE_ID id,
+                                         LPCSTR description, void* context) {
+  (void)category;
+  (void)context;
+  if (severity != D3D12_MESSAGE_SEVERITY_CORRUPTION && severity != D3D12_MESSAGE_SEVERITY_ERROR &&
+      severity != D3D12_MESSAGE_SEVERITY_WARNING) {
+    return;
+  }
+  // A broken call often repeats every frame: keep the log readable.
+  static std::atomic<u32> logged{0};
+  const u32 index = logged.fetch_add(1, std::memory_order_relaxed);
+  if (index >= 200) {
+    if (index == 200) {
+      REXUI_ERROR("D3D12 debug: more messages follow, not logged");
+    }
+    return;
+  }
+  const char* level = severity == D3D12_MESSAGE_SEVERITY_WARNING ? "WARNING" : "ERROR";
+  REXUI_ERROR("D3D12 {} #{}: {}", level, static_cast<int>(id), description ? description : "");
+}
+
+}  // namespace
 
 bool D3D12Provider::IsD3D12APIAvailable() {
   HMODULE library_d3d12 = LoadLibraryW(L"D3D12.dll");
@@ -309,6 +336,21 @@ bool D3D12Provider::Initialize(i32 adapter_index_wanted) {
     }
     if (settings_->break_on_warning.Get()) {
       d3d12_info_queue->SetBreakOnSeverity(D3D12_MESSAGE_SEVERITY_WARNING, TRUE);
+    }
+    // Without a debugger the stored messages are never seen: copy errors to the log, so a device
+    // removal (INVALID_CALL) names the call that caused it. Needs ID3D12InfoQueue1 (Windows 11 or
+    // a recent debug layer).
+    ID3D12InfoQueue1* d3d12_info_queue_1;
+    if (SUCCEEDED(d3d12_info_queue->QueryInterface(IID_PPV_ARGS(&d3d12_info_queue_1)))) {
+      DWORD callback_cookie = 0;
+      if (SUCCEEDED(d3d12_info_queue_1->RegisterMessageCallback(
+              &D3D12DebugMessageCallback, D3D12_MESSAGE_CALLBACK_FLAG_NONE, nullptr,
+              &callback_cookie))) {
+        REXUI_INFO("Direct3D 12 debug layer errors are written to the log");
+      }
+      d3d12_info_queue_1->Release();
+    } else {
+      REXUI_WARN("Direct3D 12 debug layer messages are not logged, ID3D12InfoQueue1 is missing");
     }
     d3d12_info_queue->Release();
   }
