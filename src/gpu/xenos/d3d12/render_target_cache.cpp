@@ -1083,6 +1083,7 @@ bool D3D12RenderTargetCache::Resolve(IPhysicalMemory& memory, D3D12SharedMemory&
   }
 
   if (command_processor_.IsMemoryTraceActive()) {
+    command_processor_.FlushMemoryTraceDrawGroup();
     const bool depth = resolve_info.IsCopyingDepth();
     const draw_state::ResolveEDRAMLayout& edram =
         depth ? resolve_info.depth_edram_info : resolve_info.color_edram_info;

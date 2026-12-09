@@ -51,6 +51,8 @@ class D3D12CommandProcessor : public CommandProcessor {
  public:
   /** True while gpu.d3d12.trace_memory_in_frames logs resolves, texture loads and uploads. */
   bool IsMemoryTraceActive() const { return memory_trace_frames_left_ > 0; }
+  /** Logs the draw group in progress of the memory trace, before a resolve or a frame end. */
+  void FlushMemoryTraceDrawGroup();
 
   explicit D3D12CommandProcessor(D3D12XenosGraphicsDriver* graphics_system, const TitleInfo& info,
                                  IPhysicalMemory& memory, IPhysicalWriteWatch& watch,
@@ -462,6 +464,12 @@ class D3D12CommandProcessor : public CommandProcessor {
 
   /** Counts down the guest frames of gpu.d3d12.trace_memory_in_frames, called at each swap. */
   void UpdateMemoryTrace();
+  /**
+   * Groups consecutive draws with the same targets, shaders and textures for the memory trace,
+   * logging a group when it ends.
+   */
+  void TraceDraw(const D3D12Shader& vertex_shader, const D3D12Shader* pixel_shader,
+                 bool depth_enabled);
 
   /** Advances the temporal jitter to the next guest frame. */
   void AdvanceTemporalJitter();
@@ -483,6 +491,8 @@ class D3D12CommandProcessor : public CommandProcessor {
   i32 memory_trace_countdown_ = 0;
   i32 memory_trace_frames_left_ = 0;
   u32 memory_trace_frame_index_ = 0;
+  std::string memory_trace_group_;
+  u32 memory_trace_group_draws_ = 0;
 
   /** Skips GetHostViewport when the affecting registers are unchanged. */
   struct ViewportCacheKey {

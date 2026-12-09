@@ -12,6 +12,7 @@
 #include <atomic>
 #include <bit>
 #include <algorithm>
+#include <format>
 #include <cstdarg>
 #include <cstring>
 #include <sstream>
@@ -1826,9 +1827,70 @@ void D3D12CommandProcessor::UpdateRenderDocGuestFrameCapture() {
   }
 }
 
+void D3D12CommandProcessor::FlushMemoryTraceDrawGroup() {
+  if (memory_trace_group_draws_ != 0) {
+    REXGPU_INFO("Trace: {} draw(s) {}", memory_trace_group_draws_, memory_trace_group_);
+  }
+  memory_trace_group_.clear();
+  memory_trace_group_draws_ = 0;
+}
+
+void D3D12CommandProcessor::TraceDraw(const D3D12Shader& vertex_shader,
+                                      const D3D12Shader* pixel_shader, bool depth_enabled) {
+  const xenos::RegisterFile& regs = *register_file_;
+  auto surface_info = regs.Get<xenos::reg::RB_SURFACE_INFO>();
+  auto color_mask = regs.Get<xenos::reg::RB_COLOR_MASK>();
+  std::string group = std::format(
+      "viewport {}x{} msaa {} pitch {}", static_cast<i32>(std::abs(regs.Get<f32>(
+                                             xenos::Register::PA_CL_VPORT_XSCALE)) * 2.0f),
+      static_cast<i32>(std::abs(regs.Get<f32>(xenos::Register::PA_CL_VPORT_YSCALE)) * 2.0f),
+      1u << static_cast<u32>(surface_info.msaa_samples), static_cast<u32>(surface_info.surface_pitch));
+  if (pixel_shader) {
+    for (u32 i = 0; i < 4; ++i) {
+      if (!((color_mask.value >> (i * 4)) & 0xF)) {
+        continue;
+      }
+      auto color_info = regs.Get<xenos::reg::RB_COLOR_INFO>(
+          xenos::reg::RB_COLOR_INFO::kRTRegisterIndices[i]);
+      group += std::format(" | RT{} {}t format {}", i, static_cast<u32>(color_info.color_base),
+                           static_cast<u32>(color_info.color_format));
+    }
+  }
+  if (depth_enabled) {
+    auto depth_info = regs.Get<xenos::reg::RB_DEPTH_INFO>();
+    group += std::format(" | depth {}t format {}", static_cast<u32>(depth_info.depth_base),
+                         static_cast<u32>(depth_info.depth_format));
+  }
+  group += std::format(" | VS {:016X}", vertex_shader.GetUcodeDataHash());
+  if (pixel_shader) {
+    group += std::format(" PS {:016X}", pixel_shader->GetUcodeDataHash());
+  }
+  const D3D12Shader* shaders[] = {&vertex_shader, pixel_shader};
+  for (const D3D12Shader* shader : shaders) {
+    if (!shader) {
+      continue;
+    }
+    for (const auto& binding : shader->GetTextureBindings()) {
+      xenos::TextureFetch fetch = regs.GetTextureFetch(binding.fetch_constant);
+      group += std::format(" | {}tex{} 0x{:08X} {}x{} format {}",
+                           shader == pixel_shader ? "PS " : "VS ", binding.fetch_constant,
+                           static_cast<u32>(fetch.base_address) << 12,
+                           static_cast<u32>(fetch.size_2d.width) + 1,
+                           static_cast<u32>(fetch.size_2d.height) + 1,
+                           static_cast<u32>(fetch.format));
+    }
+  }
+  if (group != memory_trace_group_) {
+    FlushMemoryTraceDrawGroup();
+    memory_trace_group_ = std::move(group);
+  }
+  ++memory_trace_group_draws_;
+}
+
 void D3D12CommandProcessor::UpdateMemoryTrace() {
   constexpr i32 kTracedFrames = 2;
   const auto& setting = GetD3D12Settings().trace_memory_in_frames;
+  FlushMemoryTraceDrawGroup();
   if (memory_trace_frames_left_ > 0) {
     --memory_trace_frames_left_;
     if (memory_trace_frames_left_ > 0) {
@@ -2319,6 +2381,11 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
 
   xenos::reg::RB_DEPTHCONTROL normalized_depth_control =
       draw_state::GetNormalizedDepthControl(regs);
+
+  if (IsMemoryTraceActive()) {
+    TraceDraw(*vertex_shader, pixel_shader,
+              normalized_depth_control.z_enable || normalized_depth_control.stencil_enable);
+  }
 
   u32 ps_param_gen_pos = UINT32_MAX;
   u32 interpolator_mask = pixel_shader
