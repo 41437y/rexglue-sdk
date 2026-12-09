@@ -1859,6 +1859,14 @@ ID3D12Resource* D3D12TextureCache::D3D12Texture::GetOrCreate3DAs2DResource(
   desc.Alignment = 0;
   desc.Width = GetKey().GetWidth();
   desc.Height = GetKey().GetHeight();
+  // The wrapper keeps the key, so a texture from a scaled resolve is loaded at the draw resolution
+  // scale: size it like CreateTexture does. Unscaled, CopyTextureRegion overran it (a 64x64 load
+  // into 32x32 with 2x scaling) and the failed command list removed the device at the end of
+  // DiRT 2 cutscenes.
+  if (GetKey().scaled_resolve) {
+    desc.Width *= d3d12_cache.GetDrawResolutionScaleX();
+    desc.Height *= d3d12_cache.GetDrawResolutionScaleY();
+  }
   desc.DepthOrArraySize = 1;
   desc.MipLevels = 1;
   desc.Format = d3d12_cache.GetDXGIResourceFormat(GetKey());
