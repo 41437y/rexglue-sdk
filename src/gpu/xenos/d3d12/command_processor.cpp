@@ -3653,6 +3653,16 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
           -2.0f * temporal_jitter_[1] / static_cast<f32>(viewport_info.xy_extent[1]);
     }
   }
+  if (IsMemoryTraceActive() && normalized_depth_control.z_enable) {
+    REXGPU_INFO("Trace:   jitter px {:.4f} {:.4f} ndc {:.6f} {:.6f} extent {}x{} offset {}x{} ndc "
+                "scale {:.6f} {:.6f} ndc offset {:.6f} {:.6f}{}",
+                temporal_jitter_[0], temporal_jitter_[1], current_draw_jitter_ndc_[0],
+                current_draw_jitter_ndc_[1], viewport_info.xy_extent[0],
+                viewport_info.xy_extent[1], viewport_info.xy_offset[0],
+                viewport_info.xy_offset[1], viewport_info.ndc_scale[0],
+                viewport_info.ndc_scale[1], viewport_info.ndc_offset[0],
+                viewport_info.ndc_offset[1], current_draw_jitter_excluded_ ? " (excluded)" : "");
+  }
   SetViewport(viewport);
 
   D3D12_RECT scissor_rect;
