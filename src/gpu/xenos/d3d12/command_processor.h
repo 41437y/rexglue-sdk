@@ -22,6 +22,8 @@
 #include <utility>
 #include <vector>
 
+#include "gpu/xenos/host/renderdoc_api.h"
+
 #include <rex/assert.h>
 #include "gpu/xenos/command_processor.h"
 #include "gpu/xenos/d3d12/deferred_command_list.h"
@@ -447,6 +449,18 @@ class D3D12CommandProcessor : public CommandProcessor {
   DeferredCommandList deferred_command_list_;
 
   bool debug_markers_enabled_ = false;
+
+  /**
+   * Captures exactly one guest frame with RenderDoc, from one swap to the next, when
+   * gpu.d3d12.renderdoc_capture_in_frames gets a new value. Present based captures only hold part
+   * of a guest frame because the host presents more often than the guest swaps.
+   */
+  void UpdateRenderDocGuestFrameCapture();
+  std::unique_ptr<rex::gpu::RenderDocAPI> renderdoc_api_;
+  bool renderdoc_api_checked_ = false;
+  bool renderdoc_capturing_ = false;
+  u64 renderdoc_capture_generation_ = 0;
+  i32 renderdoc_capture_countdown_ = 0;
 
   /** Skips GetHostViewport when the affecting registers are unchanged. */
   struct ViewportCacheKey {

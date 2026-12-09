@@ -1793,11 +1793,46 @@ void D3D12CommandProcessor::OnGammaRampPWLValueWritten() {
   gamma_ramp_pwl_up_to_date_ = false;
 }
 
+void D3D12CommandProcessor::UpdateRenderDocGuestFrameCapture() {
+  const auto& setting = GetD3D12Settings().renderdoc_capture_in_frames;
+  if (renderdoc_capturing_) {
+    // The guest frame ends here: everything since the previous swap is in the capture.
+    if (renderdoc_api_) {
+      renderdoc_api_->GetAPI100()->EndFrameCapture(nullptr, nullptr);
+    }
+    renderdoc_capturing_ = false;
+    REXGPU_INFO("RenderDoc: guest frame captured");
+  }
+  const u64 generation = setting.GetGeneration();
+  if (generation != renderdoc_capture_generation_) {
+    renderdoc_capture_generation_ = generation;
+    const i32 frames = setting.Get();
+    if (frames > 0) {
+      if (!renderdoc_api_checked_) {
+        renderdoc_api_checked_ = true;
+        renderdoc_api_ = rex::gpu::RenderDocAPI::CreateIfConnected();
+      }
+      if (renderdoc_api_) {
+        renderdoc_capture_countdown_ = frames;
+        REXGPU_INFO("RenderDoc: capturing a guest frame in {} frames", frames);
+      } else {
+        REXGPU_WARN("RenderDoc: capture requested, but RenderDoc is not attached");
+      }
+    }
+  }
+  if (renderdoc_capture_countdown_ > 0 && --renderdoc_capture_countdown_ == 0 && renderdoc_api_) {
+    renderdoc_api_->GetAPI100()->StartFrameCapture(nullptr, nullptr);
+    renderdoc_capturing_ = true;
+  }
+}
+
 void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 frontbuffer_width,
                                       u32 frontbuffer_height) {
   REX_PROFILE_SCOPE("gpu");
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
+
+  UpdateRenderDocGuestFrameCapture();
 
   if (!graphics_system_)
     return;

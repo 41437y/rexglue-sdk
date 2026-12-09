@@ -28,6 +28,10 @@ class D3D12Settings : public SettingOwner {
   REX_SETTING(bool, debug_markers, false,
               "Insert debug markers into GPU command streams for tools like PIX and RenderDoc. "
               "Turns on when RenderDoc is detected");
+  REX_SETTING(i32, renderdoc_capture_in_frames, 0,
+              "With RenderDoc attached, capture one whole guest frame after this many guest frames. "
+              "Each new value arms one capture, 0 does nothing",
+              Range{0, 100000}, kNoSave);
   REX_SETTING(bool, bindless, true, "Use bindless resources where available", kRequiresRestart);
   REX_SETTING(bool, readback_memexport, false,
               "Read data written by memory export in shaders on the CPU");
