@@ -36,6 +36,10 @@ class D3D12Settings : public SettingOwner {
               "Narrowest guest viewport, in unscaled pixels, that counts as the main scene for "
               "temporal_jitter (shadow maps and reflections are smaller)",
               Range{1, 8192});
+  REX_SETTING(bool, temporal_jitter_msaa_only, false,
+              "Jitter only draws to multisampled render targets: for titles that render a depth "
+              "pre-pass without MSAA, so that what is computed from that depth (shadows) does not "
+              "change every frame");
   REX_SETTING(std::string, temporal_jitter_exclude_shaders, "",
               "Microcode hashes (16 hex digits, separated by commas) of vertex or pixel shaders "
               "whose draws are not jittered, such as full screen passes that read the jittered "

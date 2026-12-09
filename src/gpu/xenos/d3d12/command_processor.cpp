@@ -3634,6 +3634,8 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
   current_draw_jitter_ndc_[1] = 0.0f;
   if ((temporal_jitter_[0] != 0.0f || temporal_jitter_[1] != 0.0f) &&
       !current_draw_jitter_excluded_ && normalized_depth_control.z_enable &&
+      (!GetD3D12Settings().temporal_jitter_msaa_only.Get() ||
+       register_file_->Get<xenos::reg::RB_SURFACE_INFO>().msaa_samples != xenos::MSAASamples::k1X) &&
       viewport_info.xy_extent[0] &&
       viewport_info.xy_extent[1]) {
     const u32 scale_x = texture_cache_->GetDrawResolutionScaleX();
