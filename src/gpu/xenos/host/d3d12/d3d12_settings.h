@@ -45,6 +45,9 @@ class D3D12Settings : public SettingOwner {
               "guest memory during two guest frames, to find where a texture comes from. Each new "
               "value arms one trace, 0 does nothing",
               Range{0, 100000}, kNoSave);
+  REX_SETTING(std::string, trace_shader_constants, "",
+              "Shader microcode hashes (16 hex digits, separated by commas) whose float constants "
+              "the memory trace logs, once per draw group");
   REX_SETTING(bool, bindless, true, "Use bindless resources where available", kRequiresRestart);
   REX_SETTING(bool, readback_memexport, false,
               "Read data written by memory export in shaders on the CPU");

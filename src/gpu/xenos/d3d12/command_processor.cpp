@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <format>
 #include <cstdarg>
+#include <cctype>
 #include <cstring>
 #include <sstream>
 #include <utility>
@@ -1883,6 +1884,35 @@ void D3D12CommandProcessor::TraceDraw(const D3D12Shader& vertex_shader,
   if (group != memory_trace_group_) {
     FlushMemoryTraceDrawGroup();
     memory_trace_group_ = std::move(group);
+    // Float constants of the shaders asked for, read when the group starts.
+    const std::string& wanted = GetD3D12Settings().trace_shader_constants.Get();
+    for (const D3D12Shader* shader : shaders) {
+      if (!shader || wanted.empty()) {
+        continue;
+      }
+      std::string hash = std::format("{:016X}", shader->GetUcodeDataHash());
+      std::string wanted_upper = wanted;
+      for (char& ch : wanted_upper) {
+        ch = static_cast<char>(std::toupper(static_cast<unsigned char>(ch)));
+      }
+      if (wanted_upper.find(hash) == std::string::npos) {
+        continue;
+      }
+      const bool pixel = shader == pixel_shader;
+      const auto& map = shader->GetConstantRegisterMap();
+      const u32 first_register =
+          std::to_underlying(pixel ? xenos::Register::SHADER_CONSTANT_256_X
+                                   : xenos::Register::SHADER_CONSTANT_000_X);
+      for (u32 i = 0; i < 256; ++i) {
+        if (!map.float_dynamic_addressing && !(map.float_bitmap[i >> 6] & (1ull << (i & 63)))) {
+          continue;
+        }
+        f32 v[4];
+        std::memcpy(v, &regs[first_register + (i << 2)], sizeof(v));
+        REXGPU_INFO("Trace:   {} {} c{} = {} {} {} {}", pixel ? "PS" : "VS", hash, i, v[0], v[1],
+                    v[2], v[3]);
+      }
+    }
   }
   ++memory_trace_group_draws_;
 }
