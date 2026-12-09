@@ -456,6 +456,15 @@ class D3D12CommandProcessor : public CommandProcessor {
    * of a guest frame because the host presents more often than the guest swaps.
    */
   void UpdateRenderDocGuestFrameCapture();
+
+  /** Advances the temporal jitter to the next guest frame. */
+  void AdvanceTemporalJitter();
+  /**
+   * Sub-pixel shift of the scene draws of the current guest frame, in host render target pixels,
+   * from -0.5 to 0.5, zero when gpu.d3d12.temporal_jitter is off. Temporal upscalers need it.
+   */
+  f32 temporal_jitter_[2] = {};
+  u32 temporal_jitter_index_ = 0;
   std::unique_ptr<rex::gpu::RenderDocAPI> renderdoc_api_;
   bool renderdoc_api_checked_ = false;
   bool renderdoc_capturing_ = false;

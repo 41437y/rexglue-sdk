@@ -1826,6 +1826,37 @@ void D3D12CommandProcessor::UpdateRenderDocGuestFrameCapture() {
   }
 }
 
+namespace {
+
+/** Radical inverse of index in base: the Halton sequence, in [0, 1). */
+f32 HaltonSequence(u32 index, u32 base) {
+  f32 fraction = 1.0f;
+  f32 result = 0.0f;
+  while (index > 0) {
+    fraction /= static_cast<f32>(base);
+    result += fraction * static_cast<f32>(index % base);
+    index /= base;
+  }
+  return result;
+}
+
+}  // namespace
+
+void D3D12CommandProcessor::AdvanceTemporalJitter() {
+  if (!GetD3D12Settings().temporal_jitter.Get()) {
+    temporal_jitter_[0] = 0.0f;
+    temporal_jitter_[1] = 0.0f;
+    temporal_jitter_index_ = 0;
+    return;
+  }
+  // 16 phases cover the pixel well for 1:1 and up to 2x per axis upscaling. Index 0 of the Halton
+  // sequence is 0 for every base, so start at 1.
+  constexpr u32 kPhaseCount = 16;
+  temporal_jitter_index_ = (temporal_jitter_index_ % kPhaseCount) + 1;
+  temporal_jitter_[0] = HaltonSequence(temporal_jitter_index_, 2) - 0.5f;
+  temporal_jitter_[1] = HaltonSequence(temporal_jitter_index_, 3) - 0.5f;
+}
+
 void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 frontbuffer_width,
                                       u32 frontbuffer_height) {
   REX_PROFILE_SCOPE("gpu");
@@ -1833,6 +1864,7 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
   vertex_buffers_in_sync_[1] = 0;
 
   UpdateRenderDocGuestFrameCapture();
+  AdvanceTemporalJitter();
 
   if (!graphics_system_)
     return;
@@ -3395,6 +3427,23 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
   viewport.Height = static_cast<f32>(viewport_info.xy_extent[1]);
   viewport.MinDepth = viewport_info.z_min;
   viewport.MaxDepth = viewport_info.z_max;
+  // Temporal jitter: shifting the viewport by a fraction of a pixel moves the rasterization of the
+  // whole draw, independently of the title's matrices. Only the main scene, recognized by its depth
+  // test and its width, is shifted: shadow maps, reflections, post processing and the HUD are not.
+  if ((temporal_jitter_[0] != 0.0f || temporal_jitter_[1] != 0.0f) &&
+      normalized_depth_control.z_enable) {
+    const u32 scale_x = texture_cache_->GetDrawResolutionScaleX();
+    const u32 min_width =
+        static_cast<u32>(GetD3D12Settings().temporal_jitter_min_width.Get()) * scale_x;
+    const auto& regs = *register_file_;
+    const f32 guest_viewport_width =
+        std::abs(regs.Get<f32>(xenos::Register::PA_CL_VPORT_XSCALE)) * 2.0f *
+        static_cast<f32>(scale_x);
+    if (guest_viewport_width >= static_cast<f32>(min_width)) {
+      viewport.TopLeftX += temporal_jitter_[0];
+      viewport.TopLeftY += temporal_jitter_[1];
+    }
+  }
   SetViewport(viewport);
 
   D3D12_RECT scissor_rect;

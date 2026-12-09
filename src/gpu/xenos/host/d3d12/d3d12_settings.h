@@ -28,6 +28,14 @@ class D3D12Settings : public SettingOwner {
   REX_SETTING(bool, debug_markers, false,
               "Insert debug markers into GPU command streams for tools like PIX and RenderDoc. "
               "Turns on when RenderDoc is detected");
+  REX_SETTING(bool, temporal_jitter, false,
+              "Shift scene draws by a sub-pixel amount that changes every guest frame (Halton 2,3), "
+              "for temporal upscalers such as DLSS. Only draws with a depth test and a viewport at "
+              "least temporal_jitter_min_width guest pixels wide are shifted");
+  REX_SETTING(i32, temporal_jitter_min_width, 1100,
+              "Narrowest guest viewport, in unscaled pixels, that counts as the main scene for "
+              "temporal_jitter (shadow maps and reflections are smaller)",
+              Range{1, 8192});
   REX_SETTING(i32, renderdoc_capture_in_frames, 0,
               "With RenderDoc attached, capture one whole guest frame after this many guest frames. "
               "Each new value arms one capture, 0 does nothing",
