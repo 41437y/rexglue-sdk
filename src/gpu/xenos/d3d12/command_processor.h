@@ -465,6 +465,8 @@ class D3D12CommandProcessor : public CommandProcessor {
    */
   f32 temporal_jitter_[2] = {};
   u32 temporal_jitter_index_ = 0;
+  /** NDC offset added to the current draw for the temporal jitter, zero outside the main scene. */
+  f32 current_draw_jitter_ndc_[2] = {};
   std::unique_ptr<rex::gpu::RenderDocAPI> renderdoc_api_;
   bool renderdoc_api_checked_ = false;
   bool renderdoc_capturing_ = false;

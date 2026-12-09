@@ -3427,11 +3427,15 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
   viewport.Height = static_cast<f32>(viewport_info.xy_extent[1]);
   viewport.MinDepth = viewport_info.z_min;
   viewport.MaxDepth = viewport_info.z_max;
-  // Temporal jitter: shifting the viewport by a fraction of a pixel moves the rasterization of the
-  // whole draw, independently of the title's matrices. Only the main scene, recognized by its depth
-  // test and its width, is shifted: shadow maps, reflections, post processing and the HUD are not.
+  // Temporal jitter of the main scene, recognized by its depth test and its width: shadow maps,
+  // reflections, post processing and the HUD are not jittered. The geometry moves inside the
+  // unchanged viewport (through the NDC offset, in UpdateSystemConstantValues): moving the viewport
+  // instead left the last column and row partly uncovered, flickering at the screen edges.
+  current_draw_jitter_ndc_[0] = 0.0f;
+  current_draw_jitter_ndc_[1] = 0.0f;
   if ((temporal_jitter_[0] != 0.0f || temporal_jitter_[1] != 0.0f) &&
-      normalized_depth_control.z_enable) {
+      normalized_depth_control.z_enable && viewport_info.xy_extent[0] &&
+      viewport_info.xy_extent[1]) {
     const u32 scale_x = texture_cache_->GetDrawResolutionScaleX();
     const u32 min_width =
         static_cast<u32>(GetD3D12Settings().temporal_jitter_min_width.Get()) * scale_x;
@@ -3440,8 +3444,11 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
         std::abs(regs.Get<f32>(xenos::Register::PA_CL_VPORT_XSCALE)) * 2.0f *
         static_cast<f32>(scale_x);
     if (guest_viewport_width >= static_cast<f32>(min_width)) {
-      viewport.TopLeftX += temporal_jitter_[0];
-      viewport.TopLeftY += temporal_jitter_[1];
+      // NDC spans the host viewport: one pixel is 2 / extent, and Y points up in NDC.
+      current_draw_jitter_ndc_[0] =
+          2.0f * temporal_jitter_[0] / static_cast<f32>(viewport_info.xy_extent[0]);
+      current_draw_jitter_ndc_[1] =
+          -2.0f * temporal_jitter_[1] / static_cast<f32>(viewport_info.xy_extent[1]);
     }
   }
   SetViewport(viewport);
@@ -3673,10 +3680,11 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
   }
 
   for (u32 i = 0; i < 3; ++i) {
+    const f32 ndc_offset = viewport_info.ndc_offset[i] + (i < 2 ? current_draw_jitter_ndc_[i] : 0.0f);
     dirty |= system_constants_.ndc_scale[i] != viewport_info.ndc_scale[i];
-    dirty |= system_constants_.ndc_offset[i] != viewport_info.ndc_offset[i];
+    dirty |= system_constants_.ndc_offset[i] != ndc_offset;
     system_constants_.ndc_scale[i] = viewport_info.ndc_scale[i];
-    system_constants_.ndc_offset[i] = viewport_info.ndc_offset[i];
+    system_constants_.ndc_offset[i] = ndc_offset;
   }
 
   if (vgt_draw_initiator.prim_type == xenos::PrimitiveType::kPointList) {
