@@ -30,6 +30,18 @@ class XenosSettings : public SettingOwner {
   REX_SETTING(i32, present_safe_area_y, 90, "Vertical title safe area percent", Range{50, 100});
   REX_SETTING(bool, present_dither, false, "Dither when presenting to an 8 bit swap chain");
   REX_SETTING(bool, present_allow_overscan_cutoff, false, "Allow cutting off overscan");
+  REX_SETTING(std::string, present_effect, "bilinear",
+              "Upscaling and sharpening of the presented image: bilinear, cas (AMD FidelityFX "
+              "Contrast Adaptive Sharpening) or fsr (AMD FidelityFX Super Resolution 1.0). CAS "
+              "and FSR need the D3D12 backend",
+              Allowed("bilinear", "cas", "fsr"));
+  REX_SETTING(f64, present_cas_sharpness, 0.0, "Additional CAS sharpness, 0 to 1",
+              Range{0.0, 1.0});
+  REX_SETTING(i32, present_fsr_max_passes, 4,
+              "Most FSR EASU passes, each upscales by up to 2x, then bilinear does the rest",
+              Range{1, 4});
+  REX_SETTING(f64, present_fsr_sharpness_reduction, 0.2,
+              "FSR RCAS sharpness reduction in stops, 0 is sharpest", Range{0.0, 2.0});
   REX_SETTING(std::string, readback_resolve, "none",
               "Controls CPU readback of render to texture resolve results",
               Allowed("none", "fast", "some", "full"));

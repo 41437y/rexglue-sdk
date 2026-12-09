@@ -34,6 +34,19 @@ GuestOutputPaintConfig BuildGuestOutputPaintConfig(const rex::gpu::XenosSettings
   GuestOutputPaintConfig config;
   config.SetAllowOverscanCutoff(settings.present_allow_overscan_cutoff.Get());
   config.SetDither(settings.present_dither.Get());
+  const std::string& effect = settings.present_effect.Get();
+  if (effect == "fsr") {
+    config.SetEffect(GuestOutputPaintConfig::Effect::kFsr);
+  } else if (effect == "cas") {
+    config.SetEffect(GuestOutputPaintConfig::Effect::kCas);
+  } else {
+    config.SetEffect(GuestOutputPaintConfig::Effect::kBilinear);
+  }
+  config.SetCasAdditionalSharpness(static_cast<rex::f32>(settings.present_cas_sharpness.Get()));
+  config.SetFsrMaxUpsamplingPasses(
+      static_cast<rex::u32>(settings.present_fsr_max_passes.Get()));
+  config.SetFsrSharpnessReduction(
+      static_cast<rex::f32>(settings.present_fsr_sharpness_reduction.Get()));
   return config;
 }
 
@@ -456,18 +469,112 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
     return flow;
   }
 
-  flow.effect_output_size = std::make_pair(output_width, output_height);
-  flow.effect = GuestOutputPaintEffect::kBilinear;
-  flow.has_effect = true;
+  // Intermediate images include any overscan outside the render target, so keep them within the
+  // maximum render target size.
+  u32 output_width_clamped = std::min(output_width, max_rt_width);
+  u32 output_height_clamped = std::min(output_height, max_rt_height);
 
-  if (config.GetDither()) {
-    if (!properties.is_8bpc || output_width != properties.frontbuffer_width ||
-        output_height != properties.frontbuffer_height) {
-      flow.effect = GuestOutputPaintEffect::kBilinearDither;
+  GuestOutputPaintConfig::Effect config_effect = config.GetEffect();
+  if (config_effect != GuestOutputPaintConfig::Effect::kBilinear &&
+      !SupportsFidelityFXGuestOutputEffects()) {
+    static std::atomic<bool> logged_ffx_unsupported = false;
+    if (!logged_ffx_unsupported.exchange(true)) {
+      REXUI_WARN("Presenter: CAS and FSR are not available with this graphics backend, "
+                 "using bilinear");
+    }
+    config_effect = GuestOutputPaintConfig::Effect::kBilinear;
+  }
+
+  if (config_effect != GuestOutputPaintConfig::Effect::kBilinear) {
+    // FSR and CAS fetch texels for up to 2x upscaling per pass. EASU keeps edges, so it runs
+    // several times for larger factors. CAS mostly sharpens and would oversharpen if repeated,
+    // so it scales up to 2x once and bilinear stretches the rest.
+    std::pair<u32, u32> ffx_last_size(properties.frontbuffer_width,
+                                      properties.frontbuffer_height);
+    if (config_effect == GuestOutputPaintConfig::Effect::kFsr &&
+        (ffx_last_size.first < output_width_clamped ||
+         ffx_last_size.second < output_height_clamped)) {
+      // EASU always writes an intermediate image and RCAS is 1:1, so both use the clamped size.
+      u32 easu_max_passes = config.GetFsrMaxUpsamplingPasses();
+      u32 easu_pass_count = 0;
+      while (easu_pass_count < easu_max_passes &&
+             (ffx_last_size.first < output_width_clamped ||
+              ffx_last_size.second < output_height_clamped)) {
+        ffx_last_size.first = std::min(ffx_last_size.first * 2, output_width_clamped);
+        ffx_last_size.second = std::min(ffx_last_size.second * 2, output_height_clamped);
+        REX_ASSERT(flow.effect_count < flow.effects.size());
+        flow.effect_output_sizes[flow.effect_count] = ffx_last_size;
+        flow.effects[flow.effect_count++] = GuestOutputPaintEffect::kFsrEasu;
+        ++easu_pass_count;
+      }
+      REX_ASSERT(flow.effect_count < flow.effects.size());
+      flow.effect_output_sizes[flow.effect_count] = ffx_last_size;
+      flow.effects[flow.effect_count++] = GuestOutputPaintEffect::kFsrRcas;
+    } else {
+      // CAS sharpens, downsamples, or upsamples up to 2x. The unclamped size is used because it
+      // may be the last pass; it is clamped below if bilinear follows.
+      std::pair<u32, u32> pre_cas_size = ffx_last_size;
+      ffx_last_size.first = std::min(ffx_last_size.first * 2, output_width);
+      ffx_last_size.second = std::min(ffx_last_size.second * 2, output_height);
+      REX_ASSERT(flow.effect_count < flow.effects.size());
+      flow.effect_output_sizes[flow.effect_count] = ffx_last_size;
+      flow.effects[flow.effect_count++] = ffx_last_size == pre_cas_size
+                                              ? GuestOutputPaintEffect::kCasSharpen
+                                              : GuestOutputPaintEffect::kCasResample;
     }
   }
 
-  if (flow.has_effect) {
+  std::pair<u32, u32>* last_pre_bilinear_effect_size =
+      flow.effect_count ? &flow.effect_output_sizes[flow.effect_count - 1] : nullptr;
+  if (!last_pre_bilinear_effect_size || last_pre_bilinear_effect_size->first != output_width ||
+      last_pre_bilinear_effect_size->second != output_height) {
+    // Bilinear stretches whatever the FidelityFX passes could not reach. The previous pass now
+    // writes an intermediate image, so it must fit the maximum render target size.
+    if (last_pre_bilinear_effect_size) {
+      last_pre_bilinear_effect_size->first =
+          std::min(last_pre_bilinear_effect_size->first, max_rt_width);
+      last_pre_bilinear_effect_size->second =
+          std::min(last_pre_bilinear_effect_size->second, max_rt_height);
+    }
+    REX_ASSERT(flow.effect_count < flow.effects.size());
+    flow.effect_output_sizes[flow.effect_count] = std::make_pair(output_width, output_height);
+    flow.effects[flow.effect_count++] = GuestOutputPaintEffect::kBilinear;
+  }
+
+  if (config.GetDither()) {
+    // Only the last pass dithers, sharpening would amplify the noise.
+    GuestOutputPaintEffect& last_effect = flow.effects[flow.effect_count - 1];
+    switch (last_effect) {
+      case GuestOutputPaintEffect::kBilinear:
+        // Dithering does nothing for a 1:1 copy of an 8bpc image.
+        if (!properties.is_8bpc || flow.effect_count > 1 ||
+            output_width != properties.frontbuffer_width ||
+            output_height != properties.frontbuffer_height) {
+          last_effect = GuestOutputPaintEffect::kBilinearDither;
+        }
+        break;
+      case GuestOutputPaintEffect::kCasSharpen:
+        last_effect = GuestOutputPaintEffect::kCasSharpenDither;
+        break;
+      case GuestOutputPaintEffect::kCasResample:
+        last_effect = GuestOutputPaintEffect::kCasResampleDither;
+        break;
+      case GuestOutputPaintEffect::kFsrRcas:
+        last_effect = GuestOutputPaintEffect::kFsrRcasDither;
+        break;
+      default:
+        break;
+    }
+  }
+
+#ifndef NDEBUG
+  for (size_t i = 0; i + 1 < flow.effect_count; ++i) {
+    REX_ASSERT(CanGuestOutputPaintEffectBeIntermediate(flow.effects[i]));
+  }
+  REX_ASSERT(CanGuestOutputPaintEffectBeFinal(flow.effects[flow.effect_count - 1]));
+#endif
+
+  if (flow.effect_count) {
     flow.letterbox_clear_rectangle_count = 0;
     u32 letterbox_mid_top = static_cast<u32>(std::max(flow.output_y, static_cast<i32>(0)));
     if (letterbox_mid_top) {

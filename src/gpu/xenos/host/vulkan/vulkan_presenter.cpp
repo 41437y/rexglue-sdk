@@ -1067,7 +1067,7 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
         guest_output_properties, paint_context_.swapchain_extent.width,
         paint_context_.swapchain_extent.height, max_framebuffer_extent.width,
         max_framebuffer_extent.height, guest_output_paint_config);
-    if (guest_output_flow.has_effect) {
+    if (guest_output_flow.effect_count) {
       size_t guest_output_image_paint_ref_index = SIZE_MAX;
       size_t guest_output_image_paint_ref_new_index = SIZE_MAX;
       for (size_t i = 0; i < paint_context_.guest_output_image_paint_refs.size(); ++i) {
@@ -1123,7 +1123,7 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
       }
 
       {
-        GuestOutputPaintEffect swapchain_effect = guest_output_flow.effect;
+        GuestOutputPaintEffect swapchain_effect = guest_output_flow.effects[0];
         PaintContext::GuestOutputPaintPipeline& swapchain_effect_pipeline =
             paint_context_.guest_output_paint_pipelines[static_cast<size_t>(swapchain_effect)];
         if (swapchain_effect_pipeline.swapchain_pipeline != VK_NULL_HANDLE &&
@@ -1140,7 +1140,7 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
           swapchain_effect_pipeline.swapchain_pipeline = CreateGuestOutputPaintPipeline(
               swapchain_effect, paint_context_.swapchain_render_pass);
           if (swapchain_effect_pipeline.swapchain_pipeline == VK_NULL_HANDLE) {
-            guest_output_flow.has_effect = false;
+            guest_output_flow.effect_count = 0;
           } else {
             swapchain_effect_pipeline.swapchain_format =
                 paint_context_.swapchain_render_pass_format;
@@ -1148,7 +1148,7 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
         }
       }
 
-      if (guest_output_flow.has_effect) {
+      if (guest_output_flow.effect_count) {
         paint_context_.guest_output_image_paint_refs[guest_output_image_paint_ref_index].first =
             current_paint_submission_index;
         paint_context_.guest_output_image_paint_last_submission = current_paint_submission_index;
@@ -1160,9 +1160,9 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
         VkRect2D guest_output_scissor;
         guest_output_scissor.offset.x = 0;
         guest_output_scissor.offset.y = 0;
-        GuestOutputPaintEffect effect = guest_output_flow.effect;
+        GuestOutputPaintEffect effect = guest_output_flow.effects[0];
 
-        std::pair<u32, u32> effect_rect_size = guest_output_flow.effect_output_size;
+        std::pair<u32, u32> effect_rect_size = guest_output_flow.effect_output_sizes[0];
         if (guest_output_flow.output_x == 0 && guest_output_flow.output_y == 0 &&
             effect_rect_size.first < paint_context_.swapchain_extent.width &&
             effect_rect_size.second < paint_context_.swapchain_extent.height) {
@@ -1176,7 +1176,7 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
           }
           effect_rect_size = std::make_pair(paint_context_.swapchain_extent.width,
                                             paint_context_.swapchain_extent.height);
-          guest_output_flow.effect_output_size = effect_rect_size;
+          guest_output_flow.effect_output_sizes[0] = effect_rect_size;
           guest_output_flow.output_x = 0;
           guest_output_flow.output_y = 0;
           guest_output_flow.letterbox_clear_rectangle_count = 0;
@@ -1232,7 +1232,7 @@ Presenter::PaintResult VulkanPresenter::DriverPaintAndPresent(bool execute_ui_dr
         switch (guest_output_paint_pipeline_layout_index) {
           case kGuestOutputPaintPipelineLayoutIndexBilinear: {
             effect_constants_size = sizeof(effect_constants.bilinear);
-            effect_constants.bilinear.Initialize(guest_output_flow);
+            effect_constants.bilinear.Initialize(guest_output_flow, 0);
           } break;
           default:
             break;
