@@ -60,6 +60,8 @@ void main(uint3 id : SV_DispatchThreadID) {
 }
 )";
 
+[[maybe_unused]] constexpr u64 kMaxSwapsBetweenEvaluations = 4;
+
 struct [[maybe_unused]] ConversionConstants {
   f32 scale[2];
   f32 bias;
@@ -493,13 +495,28 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
   command_processor_.SubmitBarriers();
 
   // DLSS itself, on the real command list.
-  bool reset = recreate || last_evaluated_frame_ + 1 != frame_index_;
+  // A title may present each of its frames several times (30 frames per second over 60 swaps), so
+  // only a long gap, such as a loading screen, means that the history is stale.
+  bool reset = recreate || frame_index_ - last_evaluated_frame_ > kMaxSwapsBetweenEvaluations;
   last_evaluated_frame_ = frame_index_;
   f32 jitter_x, jitter_y;
   command_processor_.GetTemporalJitter(jitter_x, jitter_y);
   if (settings.dlss_jitter_negate.Get()) {
     jitter_x = -jitter_x;
     jitter_y = -jitter_y;
+  }
+  ++stats_evaluations_;
+  stats_resets_ += reset ? 1 : 0;
+  if (stats_evaluations_ == 1) {
+    stats_first_frame_ = frame_index_;
+  }
+  if (stats_evaluations_ >= 300) {
+    REXGPU_INFO("DLSS: {} evaluations over {} guest swaps, {} with the history reset, jitter "
+                "now {:.3f} {:.3f}",
+                stats_evaluations_, frame_index_ - stats_first_frame_ + 1, stats_resets_,
+                jitter_x, jitter_y);
+    stats_evaluations_ = 0;
+    stats_resets_ = 0;
   }
   ID3D12Resource* motion_vectors = motion_vectors_;
   ID3D12Resource* output = output_;

@@ -76,6 +76,9 @@ class TemporalUpscaler {
   bool evaluated_this_frame_ = false;
   u64 frame_index_ = 0;
   u64 last_evaluated_frame_ = 0;
+  u32 stats_evaluations_ = 0;
+  u32 stats_resets_ = 0;
+  u64 stats_first_frame_ = 0;
 
   bool ngx_tried_ = false;
   bool ngx_ready_ = false;
