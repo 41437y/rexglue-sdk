@@ -36,6 +36,10 @@ class D3D12Settings : public SettingOwner {
               "Narrowest guest viewport, in unscaled pixels, that counts as the main scene for "
               "temporal_jitter (shadow maps and reflections are smaller)",
               Range{1, 8192});
+  REX_SETTING(std::string, temporal_jitter_exclude_shaders, "",
+              "Microcode hashes (16 hex digits, separated by commas) of vertex or pixel shaders "
+              "whose draws are not jittered, such as full screen passes that read the jittered "
+              "depth and must stay aligned with it");
   REX_SETTING(i32, renderdoc_capture_in_frames, 0,
               "With RenderDoc attached, capture one whole guest frame after this many guest frames. "
               "Each new value arms one capture, 0 does nothing",

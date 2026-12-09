@@ -15,6 +15,7 @@
 #include <format>
 #include <cstdarg>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <utility>
@@ -1992,6 +1993,40 @@ f32 HaltonSequence(u32 index, u32 base) {
 
 }  // namespace
 
+bool D3D12CommandProcessor::IsDrawExcludedFromJitter(const D3D12Shader& vertex_shader,
+                                                     const D3D12Shader* pixel_shader) {
+  const auto& setting = GetD3D12Settings().temporal_jitter_exclude_shaders;
+  if (setting.GetGeneration() != jitter_exclude_generation_) {
+    jitter_exclude_generation_ = setting.GetGeneration();
+    jitter_exclude_hashes_.clear();
+    std::string digits;
+    auto flush = [&]() {
+      if (!digits.empty() && digits.size() <= 16) {
+        jitter_exclude_hashes_.push_back(std::strtoull(digits.c_str(), nullptr, 16));
+      }
+      digits.clear();
+    };
+    for (char ch : setting.Get()) {
+      if (std::isxdigit(static_cast<unsigned char>(ch))) {
+        digits.push_back(ch);
+      } else {
+        flush();
+      }
+    }
+    flush();
+  }
+  if (jitter_exclude_hashes_.empty()) {
+    return false;
+  }
+  for (u64 hash : jitter_exclude_hashes_) {
+    if (hash == vertex_shader.GetUcodeDataHash() ||
+        (pixel_shader && hash == pixel_shader->GetUcodeDataHash())) {
+      return true;
+    }
+  }
+  return false;
+}
+
 void D3D12CommandProcessor::AdvanceTemporalJitter() {
   if (!GetD3D12Settings().temporal_jitter.Get() && GetD3D12Settings().dlss.Get() == "off") {
     temporal_jitter_[0] = 0.0f;
@@ -2557,6 +2592,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
   scissor.extent[0] *= draw_resolution_scale_x;
   scissor.extent[1] *= draw_resolution_scale_y;
 
+  current_draw_jitter_excluded_ = IsDrawExcludedFromJitter(*vertex_shader, pixel_shader);
   UpdateFixedFunctionState(viewport_info, scissor, primitive_polygonal, normalized_depth_control);
 
   UpdateSystemConstantValues(memexport_used, primitive_polygonal,
@@ -3597,7 +3633,8 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
   current_draw_jitter_ndc_[0] = 0.0f;
   current_draw_jitter_ndc_[1] = 0.0f;
   if ((temporal_jitter_[0] != 0.0f || temporal_jitter_[1] != 0.0f) &&
-      normalized_depth_control.z_enable && viewport_info.xy_extent[0] &&
+      !current_draw_jitter_excluded_ && normalized_depth_control.z_enable &&
+      viewport_info.xy_extent[0] &&
       viewport_info.xy_extent[1]) {
     const u32 scale_x = texture_cache_->GetDrawResolutionScaleX();
     const u32 min_width =

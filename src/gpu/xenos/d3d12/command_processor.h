@@ -485,6 +485,9 @@ class D3D12CommandProcessor : public CommandProcessor {
   void TraceDraw(const D3D12Shader& vertex_shader, const D3D12Shader* pixel_shader,
                  bool depth_enabled);
 
+  /** Whether gpu.d3d12.temporal_jitter_exclude_shaders names a shader of the draw. */
+  bool IsDrawExcludedFromJitter(const D3D12Shader& vertex_shader, const D3D12Shader* pixel_shader);
+
   /** Advances the temporal jitter to the next guest frame. */
   void AdvanceTemporalJitter();
   /**
@@ -492,6 +495,9 @@ class D3D12CommandProcessor : public CommandProcessor {
    * from -0.5 to 0.5, zero when gpu.d3d12.temporal_jitter is off. Temporal upscalers need it.
    */
   f32 temporal_jitter_[2] = {};
+  bool current_draw_jitter_excluded_ = false;
+  u64 jitter_exclude_generation_ = UINT64_MAX;
+  std::vector<u64> jitter_exclude_hashes_;
   u32 temporal_jitter_index_ = 0;
   /** NDC offset added to the current draw for the temporal jitter, zero outside the main scene. */
   f32 current_draw_jitter_ndc_[2] = {};
