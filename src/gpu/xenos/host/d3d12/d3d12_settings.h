@@ -63,6 +63,11 @@ class D3D12Settings : public SettingOwner {
               "NVIDIA DLSS on the image of the draw named by dlss_after_pixel_shader: off, or dlaa "
               "(anti-aliasing at the render resolution). Needs an NVIDIA RTX GPU and a build with "
               "DLSS. Turns on temporal_jitter");
+  REX_SETTING(std::string, dlss_status, "",
+              "Written by the driver, for menus: available, needs_driver (DLSS needs a newer "
+              "NVIDIA driver), unavailable (not an NVIDIA RTX GPU) or not_built (the build has no "
+              "DLSS)",
+              kNoSave);
   REX_SETTING(std::string, dlss_after_pixel_shader, "",
               "Microcode hash (16 hex digits) of the pixel shader of the guest draw after which "
               "DLSS runs, on its first color render target, once per guest frame");

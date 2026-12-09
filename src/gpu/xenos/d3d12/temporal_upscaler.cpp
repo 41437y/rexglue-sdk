@@ -146,6 +146,13 @@ bool TemporalUpscaler::IsBuiltIn() {
 #endif
 }
 
+void TemporalUpscaler::PublishAvailability() {
+  InitializeNgx();
+  // The driver owns the settings, the command processor only sees them as const.
+  auto& status = const_cast<D3D12Settings&>(command_processor_.GetD3D12Settings()).dlss_status;
+  (void)status.Set(SettingLayer::kRuntime, std::string(ngx_status_));
+}
+
 void TemporalUpscaler::OnSwap() {
   ++frame_index_;
   evaluated_this_frame_ = false;
@@ -305,6 +312,7 @@ bool TemporalUpscaler::InitializeNgx() {
   if (NgxFailed(result) || !available) {
     REXGPU_WARN("DLSS: not available on this GPU{}",
                 needs_driver ? ", the NVIDIA driver needs an update" : "");
+    ngx_status_ = needs_driver ? "needs_driver" : "unavailable";
     NVSDK_NGX_D3D12_DestroyParameters(ngx_parameters_);
     ngx_parameters_ = nullptr;
     NVSDK_NGX_D3D12_Shutdown1(device);
@@ -312,9 +320,10 @@ bool TemporalUpscaler::InitializeNgx() {
   }
   REXGPU_INFO("DLSS: available");
   ngx_ready_ = true;
+  ngx_status_ = "available";
   return true;
 #else
-  REXGPU_WARN("DLSS: this build has no DLSS support (REXGLUE_DLSS_SDK_DIR was not set)");
+  ngx_status_ = "not_built";
   return false;
 #endif
 }

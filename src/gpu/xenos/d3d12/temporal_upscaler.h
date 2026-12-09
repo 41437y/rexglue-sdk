@@ -50,6 +50,12 @@ class TemporalUpscaler {
   /** True when this build has DLSS support compiled in. */
   static bool IsBuiltIn();
 
+  /**
+   * Initializes NGX and writes gpu.d3d12.dlss_status, so that a menu can offer DLSS only where it
+   * runs. Called once when the command processor starts.
+   */
+  void PublishAvailability();
+
   /** Called after each guest draw that went to the host, with its pixel shader (may be null). */
   void OnDraw(const D3D12Shader* pixel_shader);
   /** Called at each guest frame swap. */
@@ -82,6 +88,8 @@ class TemporalUpscaler {
 
   bool ngx_tried_ = false;
   bool ngx_ready_ = false;
+  /** Value for gpu.d3d12.dlss_status after InitializeNgx. */
+  const char* ngx_status_ = "unavailable";
   bool conversion_tried_ = false;
   bool conversion_ready_ = false;
   bool warned_inputs_ = false;

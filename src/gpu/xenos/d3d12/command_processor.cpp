@@ -1132,6 +1132,7 @@ bool D3D12CommandProcessor::SetupContext() {
 
   temporal_upscaler_ =
       std::make_unique<TemporalUpscaler>(*this, *render_target_cache_, *texture_cache_);
+  temporal_upscaler_->PublishAvailability();
 
   pipeline_cache_ = std::make_unique<PipelineCache>(*this, *register_file_, *render_target_cache_,
                                                     bindless_resources_used_);
