@@ -49,6 +49,9 @@ namespace rex::gpu::d3d12 {
 
 class D3D12CommandProcessor : public CommandProcessor {
  public:
+  /** True while gpu.d3d12.trace_memory_in_frames logs resolves, texture loads and uploads. */
+  bool IsMemoryTraceActive() const { return memory_trace_frames_left_ > 0; }
+
   explicit D3D12CommandProcessor(D3D12XenosGraphicsDriver* graphics_system, const TitleInfo& info,
                                  IPhysicalMemory& memory, IPhysicalWriteWatch& watch,
                                  IGuestInterrupts& interrupts);
@@ -457,6 +460,9 @@ class D3D12CommandProcessor : public CommandProcessor {
    */
   void UpdateRenderDocGuestFrameCapture();
 
+  /** Counts down the guest frames of gpu.d3d12.trace_memory_in_frames, called at each swap. */
+  void UpdateMemoryTrace();
+
   /** Advances the temporal jitter to the next guest frame. */
   void AdvanceTemporalJitter();
   /**
@@ -472,6 +478,11 @@ class D3D12CommandProcessor : public CommandProcessor {
   bool renderdoc_capturing_ = false;
   u64 renderdoc_capture_generation_ = 0;
   i32 renderdoc_capture_countdown_ = 0;
+
+  u64 memory_trace_generation_ = 0;
+  i32 memory_trace_countdown_ = 0;
+  i32 memory_trace_frames_left_ = 0;
+  u32 memory_trace_frame_index_ = 0;
 
   /** Skips GetHostViewport when the affecting registers are unchanged. */
   struct ViewportCacheKey {

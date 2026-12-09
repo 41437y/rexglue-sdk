@@ -713,6 +713,13 @@ bool TextureCache::LoadTextureData(Texture& texture) {
   if (!PrepareTextureLoad(texture, pending_load, pending_ranges, pending_range_count)) {
     return true;
   }
+  if (memory_trace_) {
+    const TextureKey& key = texture.GetKey();
+    REXGPU_INFO("Trace: texture load {}x{} {} {}base 0x{:08X} pitch {} size 0x{:08X}",
+                key.GetWidth(), key.GetHeight(), xenos::FormatInfo::Get(key.format)->name,
+                key.scaled_resolve ? "scaled " : "", key.base_page << 12, key.pitch << 5,
+                texture.GetGuestBaseSize());
+  }
 
   std::pair<u32, u32> pending_range_pairs[2];
   for (size_t i = 0; i < pending_range_count; ++i) {

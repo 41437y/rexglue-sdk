@@ -46,6 +46,9 @@ namespace rex::gpu {
  */
 class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
  public:
+  /** Logs each texture load from guest memory, for gpu.d3d12.trace_memory_in_frames. */
+  void SetMemoryTrace(bool enabled) { memory_trace_ = enabled; }
+
   /**
    * The half pixel offset fill in the resolve shaders covers up to three pixels. The bit counts
    * for passing the scale to shaders limit it. The 490 MB EDRAM buffer must fit the Direct3D 12
@@ -431,6 +434,7 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
   static u32 GetIntegerScaleBits(xenos::TextureFormat guest_format, u32 num_format,
                                  u32 host_swizzle, u8 swizzled_signs);
   bool LoadTextureData(Texture& texture);
+  bool memory_trace_ = false;
   /**
    * Loads the base level, the mips or both from the shared memory or the scaled resolve memory.
    * The caller manages shared memory, so the implementation only loads the data into the texture.

@@ -1826,6 +1826,36 @@ void D3D12CommandProcessor::UpdateRenderDocGuestFrameCapture() {
   }
 }
 
+void D3D12CommandProcessor::UpdateMemoryTrace() {
+  constexpr i32 kTracedFrames = 2;
+  const auto& setting = GetD3D12Settings().trace_memory_in_frames;
+  if (memory_trace_frames_left_ > 0) {
+    --memory_trace_frames_left_;
+    if (memory_trace_frames_left_ > 0) {
+      REXGPU_INFO("Trace: ===== guest frame {} =====", ++memory_trace_frame_index_);
+    } else {
+      REXGPU_INFO("Trace: end");
+    }
+  }
+  const u64 generation = setting.GetGeneration();
+  if (generation != memory_trace_generation_) {
+    memory_trace_generation_ = generation;
+    memory_trace_countdown_ = setting.Get();
+    if (memory_trace_countdown_ > 0) {
+      REXGPU_INFO("Trace: guest memory trace in {} frames", memory_trace_countdown_);
+    }
+  }
+  if (memory_trace_countdown_ > 0 && --memory_trace_countdown_ == 0) {
+    memory_trace_frames_left_ = kTracedFrames;
+    memory_trace_frame_index_ = 1;
+    REXGPU_INFO("Trace: start, {} guest frames", kTracedFrames);
+    REXGPU_INFO("Trace: ===== guest frame 1 =====");
+  }
+  if (texture_cache_) {
+    texture_cache_->SetMemoryTrace(memory_trace_frames_left_ > 0);
+  }
+}
+
 namespace {
 
 /** Radical inverse of index in base: the Halton sequence, in [0, 1). */
@@ -1864,6 +1894,7 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
   vertex_buffers_in_sync_[1] = 0;
 
   UpdateRenderDocGuestFrameCapture();
+  UpdateMemoryTrace();
   AdvanceTemporalJitter();
 
   if (!graphics_system_)

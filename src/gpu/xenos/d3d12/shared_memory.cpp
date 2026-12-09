@@ -297,6 +297,12 @@ bool D3D12SharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& upl
   if (upload_page_ranges.empty()) {
     return true;
   }
+  if (command_processor_.IsMemoryTraceActive()) {
+    for (const auto& range : upload_page_ranges) {
+      REXGPU_INFO("Trace: CPU upload 0x{:08X} size 0x{:08X}", range.first << GetPageSizeLog2(),
+                  range.second << GetPageSizeLog2());
+    }
+  }
   CommitUAVWritesAndTransitionBuffer(D3D12_RESOURCE_STATE_COPY_DEST);
   command_processor_.SubmitBarriers();
   auto& command_list = command_processor_.GetDeferredCommandList();

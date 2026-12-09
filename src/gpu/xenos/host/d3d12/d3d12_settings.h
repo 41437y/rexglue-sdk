@@ -40,6 +40,11 @@ class D3D12Settings : public SettingOwner {
               "With RenderDoc attached, capture one whole guest frame after this many guest frames. "
               "Each new value arms one capture, 0 does nothing",
               Range{0, 100000}, kNoSave);
+  REX_SETTING(i32, trace_memory_in_frames, 0,
+              "After this many guest frames, log every resolve, texture load and CPU upload of "
+              "guest memory during two guest frames, to find where a texture comes from. Each new "
+              "value arms one trace, 0 does nothing",
+              Range{0, 100000}, kNoSave);
   REX_SETTING(bool, bindless, true, "Use bindless resources where available", kRequiresRestart);
   REX_SETTING(bool, readback_memexport, false,
               "Read data written by memory export in shaders on the CPU");

@@ -1082,6 +1082,24 @@ bool D3D12RenderTargetCache::Resolve(IPhysicalMemory& memory, D3D12SharedMemory&
     return false;
   }
 
+  if (command_processor_.IsMemoryTraceActive()) {
+    const bool depth = resolve_info.IsCopyingDepth();
+    const draw_state::ResolveEDRAMLayout& edram =
+        depth ? resolve_info.depth_edram_info : resolve_info.color_edram_info;
+    REXGPU_INFO("Trace: resolve {} {}x{} from EDRAM {}t pitch {}t format {} msaa {} -> "
+                "0x{:08X} (extent 0x{:08X} size 0x{:08X}) dest format {}{}",
+                depth ? "depth" : "color", resolve_info.coordinate_info.width_div_8 * 8,
+                resolve_info.height_div_8 * 8,
+                depth ? resolve_info.depth_original_base : resolve_info.color_original_base,
+                static_cast<u32>(edram.pitch_tiles), static_cast<u32>(edram.format),
+                1u << static_cast<u32>(edram.msaa_samples), resolve_info.copy_dest_base,
+                resolve_info.copy_dest_extent_start, resolve_info.copy_dest_extent_length,
+                static_cast<u32>(resolve_info.copy_dest_info.copy_dest_format),
+                resolve_info.rb_copy_control.copy_command == xenos::CopyCommand::kNull
+                    ? " (clear only)"
+                    : "");
+  }
+
   if (!resolve_info.coordinate_info.width_div_8 || !resolve_info.height_div_8) {
     return true;
   }
