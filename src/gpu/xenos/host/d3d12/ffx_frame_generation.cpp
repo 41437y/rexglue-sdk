@@ -314,6 +314,7 @@ void FfxFrameGeneration::Prepare(ID3D12GraphicsCommandList* command_list,
     return;
   }
   prepared_pending_ = true;
+  ++prepared_frames_;
 }
 
 HRESULT FfxFrameGeneration::ConfigureAndPresent(IDXGISwapChain* swap_chain, i32 rect_x,
@@ -376,8 +377,9 @@ HRESULT FfxFrameGeneration::ConfigureAndPresent(IDXGISwapChain* swap_chain, i32 
   }
   if (presents_ % 600 == 0) {
     REXGPU_INFO("FSR frame generation: {} of the last 600 presents with a generated frame, {} of "
-                "them with the image without the HUD",
-                generated_presents_, hudless_presents_);
+                "them with the image without the HUD; {} frames prepared",
+                generated_presents_, hudless_presents_, prepared_frames_);
+    prepared_frames_ = 0;
     generated_presents_ = 0;
     hudless_presents_ = 0;
   }

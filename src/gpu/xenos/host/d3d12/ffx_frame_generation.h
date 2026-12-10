@@ -128,6 +128,7 @@ class FfxFrameGeneration {
   u64 presents_ = 0;
   u64 generated_presents_ = 0;
   u64 hudless_presents_ = 0;
+  u64 prepared_frames_ = 0;
   u32 window_presents_ = 0;
   u32 window_generated_ = 0;
   i32 published_percent_ = 0;

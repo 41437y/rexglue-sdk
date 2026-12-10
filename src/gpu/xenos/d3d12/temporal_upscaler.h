@@ -161,6 +161,10 @@ class TemporalUpscaler {
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT dump_layouts_[2] = {};
   DXGI_FORMAT dump_formats_[2] = {};
   u32 stats_evaluations_ = 0;
+  // Frame generation: over 600 guest frames, how many reached the trigger draw and were prepared.
+  u32 stats_fg_swaps_ = 0;
+  u32 stats_fg_triggers_ = 0;
+  u32 stats_fg_prepared_ = 0;
   u32 stats_resets_ = 0;
   u64 stats_first_frame_ = 0;
 

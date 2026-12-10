@@ -275,6 +275,16 @@ void TemporalUpscaler::PublishAvailability() {
 void TemporalUpscaler::OnSwap() {
   ++frame_index_;
   evaluated_this_frame_ = false;
+  if (command_processor_.GetD3D12Provider().GetFrameGeneration().WantsPrepare()) {
+    if (++stats_fg_swaps_ >= 600) {
+      REXGPU_INFO("Frame generation: of the last 600 guest frames, {} reached the trigger draw "
+                  "and {} were prepared",
+                  stats_fg_triggers_, stats_fg_prepared_);
+      stats_fg_swaps_ = 0;
+      stats_fg_triggers_ = 0;
+      stats_fg_prepared_ = 0;
+    }
+  }
   WriteTraceDump();
 }
 
@@ -402,6 +412,7 @@ void TemporalUpscaler::OnDraw(const D3D12Shader* pixel_shader) {
     return;
   }
   evaluated_this_frame_ = true;
+  ++stats_fg_triggers_;
   i32 depth_fetch = settings.dlss_depth_fetch.Get();
   i32 motion_fetch = settings.dlss_motion_fetch.Get();
   if (depth_fetch < 0 || motion_fetch < 0) {
@@ -552,6 +563,7 @@ void TemporalUpscaler::PrepareFrameGeneration(ID3D12Resource* depth, u32 width, 
     return;
   }
   ++frame_generation_frames_;
+  ++stats_fg_prepared_;
   frame_generation_last_frame_ = frame_index_;
   gpu::d3d12::FfxFrameGeneration::PrepareInputs inputs = {};
   inputs.depth = depth;
