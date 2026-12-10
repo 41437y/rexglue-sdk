@@ -18,6 +18,7 @@
 #include "gpu/xenos/host/d3d12/d3d12_immediate_drawer.h"
 #include "gpu/xenos/host/d3d12/d3d12_presenter.h"
 #include "gpu/xenos/host/d3d12/d3d12_provider.h"
+#include "gpu/xenos/host/d3d12/ffx_frame_generation.h"
 
 #include <malloc.h>
 
@@ -72,7 +73,16 @@ std::unique_ptr<D3D12Provider> D3D12Provider::Create(i32 adapter_index,
   return provider;
 }
 
+FfxFrameGeneration& D3D12Provider::GetFrameGeneration() const {
+  std::lock_guard lock(frame_generation_mutex_);
+  if (!frame_generation_) {
+    frame_generation_ = std::make_unique<FfxFrameGeneration>(const_cast<D3D12Provider&>(*this));
+  }
+  return *frame_generation_;
+}
+
 D3D12Provider::~D3D12Provider() {
+  frame_generation_.reset();
   if (graphics_analysis_ != nullptr) {
     graphics_analysis_->Release();
   }

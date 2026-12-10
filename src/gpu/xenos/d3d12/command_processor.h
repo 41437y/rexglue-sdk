@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstring>
 #include <deque>
 #include <memory>
 #include <optional>
@@ -61,6 +62,17 @@ class D3D12CommandProcessor : public CommandProcessor {
    * take the frame as not jittered, or it shakes the image by the offset it believes is there.
    */
   u32 GetJitteredDrawsThisFrame() const { return jittered_draws_this_frame_; }
+  /**
+   * View-projection matrix of this frame (4 rows, row vectors), from the draw that
+   * gpu.d3d12.frame_generation_camera_vertex_shader names; false if there was none.
+   */
+  bool GetCameraViewProjection(f32* matrix_out) const {
+    if (!camera_captured_this_frame_) {
+      return false;
+    }
+    std::memcpy(matrix_out, camera_view_projection_, sizeof(camera_view_projection_));
+    return true;
+  }
   /**
    * Forgets the bindings of the command list after a callback of the deferred command list
    * (DeferredCommandList::ExecuteCallback), which may have changed any of them.
@@ -493,6 +505,11 @@ class D3D12CommandProcessor : public CommandProcessor {
   void TraceDraw(const D3D12Shader& vertex_shader, const D3D12Shader* pixel_shader,
                  bool depth_enabled);
 
+  /**
+   * Keeps the view-projection matrix of the first draw of the frame whose vertex shader is
+   * gpu.d3d12.frame_generation_camera_vertex_shader, for frame generation.
+   */
+  void CaptureCamera(const D3D12Shader& vertex_shader);
   /** Whether gpu.d3d12.temporal_jitter_exclude_shaders names a shader of the draw. */
   bool IsDrawExcludedFromJitter(const D3D12Shader& vertex_shader, const D3D12Shader* pixel_shader);
 
@@ -508,6 +525,10 @@ class D3D12CommandProcessor : public CommandProcessor {
   u32 current_draw_lod_bias_negative_eighths_ = 0;
   u64 jitter_exclude_generation_ = UINT64_MAX;
   std::vector<u64> jitter_exclude_hashes_;
+  u64 camera_shader_generation_ = UINT64_MAX;
+  u64 camera_shader_hash_ = 0;
+  bool camera_captured_this_frame_ = false;
+  f32 camera_view_projection_[16] = {};
   u32 temporal_jitter_index_ = 0;
   /** NDC offset added to the current draw for the temporal jitter, zero outside the main scene. */
   f32 current_draw_jitter_ndc_[2] = {};

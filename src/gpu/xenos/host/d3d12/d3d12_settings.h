@@ -65,6 +65,22 @@ class D3D12Settings : public SettingOwner {
               "the size of the game image on screen, the HUD kept from the title; dlaa when the "
               "screen is not larger). Needs an NVIDIA RTX GPU and a build with DLSS. Turns on "
               "temporal_jitter");
+  REX_SETTING(std::string, frame_generation, "off",
+              "Frame generation: off, or fsr (AMD FSR frame generation, any recent GPU; needs "
+              "amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll next to "
+              "the executable). Applies when the swap chain is created, at the next launch");
+  REX_SETTING(std::string, frame_generation_status, "",
+              "Written by the driver, for menus: available, not_installed (the AMD DLLs are not "
+              "next to the executable) or failed",
+              kNoSave);
+  REX_SETTING(bool, frame_generation_debug, false,
+              "Draw AMD's frame generation debug lines (tearing and pacing) on the image", kNoSave);
+  REX_SETTING(std::string, frame_generation_camera_vertex_shader, "",
+              "Vertex shader hash (16 hex digits) of a draw whose float constants hold the "
+              "current view-projection matrix, for the camera that frame generation asks for");
+  REX_SETTING(i32, frame_generation_camera_constant, 0,
+              "First of the 4 float constants (rows, row vectors) of that matrix in that vertex "
+              "shader, 0 for none", Range{0, 252});
   REX_SETTING(f64, dlss_output_scale, 0.0,
               "With dlss = upscale: output size as a factor of the render resolution (1 to 3), or "
               "0 for the size of the game image on screen", Range{0.0, 3.0});

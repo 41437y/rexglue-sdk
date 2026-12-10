@@ -25,6 +25,7 @@
 #include <rex/assert.h>
 #include <rex/platform/perf.h>
 #include "gpu/xenos/d3d12/command_processor.h"
+#include "gpu/xenos/host/d3d12/ffx_frame_generation.h"
 #include "gpu/xenos/physical_memory.h"
 #include "gpu/xenos/d3d12/d3d12_xenos_graphics_driver.h"
 #include "gpu/xenos/d3d12/shader.h"
@@ -1133,6 +1134,10 @@ bool D3D12CommandProcessor::SetupContext() {
   temporal_upscaler_ =
       std::make_unique<TemporalUpscaler>(*this, *render_target_cache_, *texture_cache_);
   temporal_upscaler_->PublishAvailability();
+  // The driver owns the settings, the command processor only sees them as const.
+  (void)const_cast<D3D12Settings&>(GetD3D12Settings())
+      .frame_generation_status.Set(SettingLayer::kRuntime,
+                                   std::string(GetD3D12Provider().GetFrameGeneration().GetStatus()));
 
   pipeline_cache_ = std::make_unique<PipelineCache>(*this, *register_file_, *render_target_cache_,
                                                     bindless_resources_used_);
@@ -1994,6 +1999,28 @@ f32 HaltonSequence(u32 index, u32 base) {
 
 }  // namespace
 
+void D3D12CommandProcessor::CaptureCamera(const D3D12Shader& vertex_shader) {
+  if (camera_captured_this_frame_) {
+    return;
+  }
+  const auto& setting = GetD3D12Settings().frame_generation_camera_vertex_shader;
+  if (setting.GetGeneration() != camera_shader_generation_) {
+    camera_shader_generation_ = setting.GetGeneration();
+    const std::string& text = setting.Get();
+    camera_shader_hash_ = text.empty() ? 0 : std::strtoull(text.c_str(), nullptr, 16);
+  }
+  const i32 first_constant = GetD3D12Settings().frame_generation_camera_constant.Get();
+  if (!camera_shader_hash_ || first_constant <= 0 ||
+      vertex_shader.GetUcodeDataHash() != camera_shader_hash_) {
+    return;
+  }
+  const auto& regs = *register_file_;
+  const u32 first_register = std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X) +
+                             static_cast<u32>(first_constant) * 4;
+  std::memcpy(camera_view_projection_, &regs[first_register], sizeof(camera_view_projection_));
+  camera_captured_this_frame_ = true;
+}
+
 bool D3D12CommandProcessor::IsDrawExcludedFromJitter(const D3D12Shader& vertex_shader,
                                                      const D3D12Shader* pixel_shader) {
   const auto& setting = GetD3D12Settings().temporal_jitter_exclude_shaders;
@@ -2082,6 +2109,7 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
     temporal_upscaler_->OnSwap();
   }
   jittered_draws_this_frame_ = 0;
+  camera_captured_this_frame_ = false;
   AdvanceTemporalJitter();
 
   if (!graphics_system_)
@@ -2637,6 +2665,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
   scissor.extent[1] *= draw_resolution_scale_y;
 
   current_draw_jitter_excluded_ = IsDrawExcludedFromJitter(*vertex_shader, pixel_shader);
+  CaptureCamera(*vertex_shader);
   UpdateFixedFunctionState(viewport_info, scissor, primitive_polygonal, normalized_depth_control);
 
   UpdateSystemConstantValues(memexport_used, primitive_polygonal,

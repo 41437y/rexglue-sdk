@@ -237,6 +237,8 @@ class D3D12Presenter final : public Presenter {
     bool swap_chain_allows_tearing = false;
     Microsoft::WRL::ComPtr<IDXGISwapChain3> swap_chain;
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kSwapChainBufferCount> swap_chain_buffers;
+    /** Set when the swap chain is AMD's frame generation one. */
+    FfxFrameGeneration* frame_generation = nullptr;
   };
 
   bool InitializeSurfaceIndependent();

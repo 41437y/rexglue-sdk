@@ -107,6 +107,7 @@ if (REXGLUE_GPU_D3D12)
       host/d3d12/d3d12_submission_tracker.cpp
       host/d3d12/d3d12_upload_buffer_pool.cpp
       host/d3d12/d3d12_objects.cpp
+      host/d3d12/ffx_frame_generation.cpp
   )
   set(REXGPU_XENOS_D3D12_ALL ${REXGPU_XENOS_DXBC_THIRDPARTY_SOURCES} ${REXGPU_XENOS_DXBC_SOURCES}
                              ${REXGPU_XENOS_D3D12_SOURCES} ${REXGPU_XENOS_HOST_D3D12_SOURCES}
@@ -204,6 +205,9 @@ if (REXGLUE_GPU_D3D12)
     ${REXGPU_XENOS_D3D12_ALL}
   )
   target_compile_definitions(rexgpu-xenos-d3d12 PRIVATE REX_GPU_XENOS_STATIC)
+  # AMD FSR SDK API headers (MIT); the signed AMD DLLs are loaded at run time when present.
+  target_include_directories(rexgpu-xenos-d3d12 SYSTEM PRIVATE
+                             "${REXGLUE_ROOT}/thirdparty/fidelityfx")
   # NVIDIA DLSS: the SDK (https://github.com/NVIDIA/DLSS) is under NVIDIA's own license, so it is
   # not part of this repository. Point REXGLUE_DLSS_SDK_DIR at a copy to build DLSS support, and
   # ship lib/Windows_x86_64/rel/nvngx_dlss.dll next to the executable.

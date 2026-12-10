@@ -12,6 +12,7 @@
 #pragma once
 
 #include <memory>
+#include <mutex>
 #include <rex/settings_registry.h>
 
 #include "gpu/xenos/host/d3d12/d3d12_api.h"
@@ -19,6 +20,8 @@
 #include "gpu/xenos/host/graphics_provider.h"
 
 namespace rex::gpu::d3d12 {
+
+class FfxFrameGeneration;
 
 class D3D12Provider : public GraphicsProvider {
   struct Key {};
@@ -47,6 +50,8 @@ class D3D12Provider : public GraphicsProvider {
   std::unique_ptr<OverlayDrawer> CreateImmediateDrawer() override;
 
   IDXGIFactory2* GetDXGIFactory() const { return dxgi_factory_; }
+  /** AMD FSR frame generation, shared by the presenter and the command processor. */
+  FfxFrameGeneration& GetFrameGeneration() const;
   /** Returns null when PIX is not attached. */
   IDXGraphicsAnalysis* GetGraphicsAnalysis() const { return graphics_analysis_; }
   ID3D12Device* GetDevice() const { return device_; }
@@ -153,6 +158,9 @@ class D3D12Provider : public GraphicsProvider {
 
   HMODULE library_dxcompiler_ = nullptr;
   DxcCreateInstanceProc pfn_dxcompiler_dxc_create_instance_ = nullptr;
+
+  mutable std::mutex frame_generation_mutex_;
+  mutable std::unique_ptr<FfxFrameGeneration> frame_generation_;
 
   IDXGIFactory2* dxgi_factory_ = nullptr;
   ID3D12Device* device_ = nullptr;

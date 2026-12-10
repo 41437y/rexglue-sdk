@@ -20,6 +20,7 @@
 #include <rex/math.h>
 #include "gpu/xenos/host/d3d12/d3d12_presenter.h"
 #include "gpu/xenos/host/d3d12/d3d12_provider.h"
+#include "gpu/xenos/host/d3d12/ffx_frame_generation.h"
 #include "gpu/xenos/host/d3d12/d3d12_objects.h"
 #include <rex/utility.h>
 #include <rex/settings_registry.h>
@@ -74,6 +75,9 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
       return SurfacePaintConnectResult::kSuccessUnchanged;
     }
     paint_context_.AwaitSwapChainUsageCompletion();
+    if (paint_context_.frame_generation) {
+      paint_context_.frame_generation->BeforeSwapChainResize();
+    }
     // ResizeBuffers cannot toggle the tearing flag, so reuse the value from swap chain creation.
     for (Microsoft::WRL::ComPtr<ID3D12Resource>& swap_chain_buffer_ref :
          paint_context_.swap_chain_buffers) {
@@ -94,6 +98,10 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
       if (swap_chain_resized) {
         paint_context_.swap_chain_width = new_swap_chain_width;
         paint_context_.swap_chain_height = new_swap_chain_height;
+        if (paint_context_.frame_generation) {
+          paint_context_.frame_generation->SetSwapChainSize(
+              new_swap_chain_width, new_swap_chain_height, kSwapChainFormat);
+        }
       }
     }
     if (!swap_chain_resized) {
@@ -132,8 +140,14 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
       case gpu::Surface::kTypeIndexWin32HWND: {
         HWND surface_hwnd =
             static_cast<HWND>(static_cast<const gpu::NativeSurface&>(new_surface).GetHWND());
-        if (FAILED(dxgi_factory->CreateSwapChainForHwnd(
-                direct_queue, surface_hwnd, &swap_chain_desc, nullptr, nullptr, &swap_chain_1))) {
+        // AMD FSR frame generation replaces the swap chain when asked for and available.
+        FfxFrameGeneration& frame_generation = provider_.GetFrameGeneration();
+        if (frame_generation.CreateSwapChainForHwnd(surface_hwnd, swap_chain_desc,
+                                                    swap_chain_1.GetAddressOf())) {
+          paint_context_.frame_generation = &frame_generation;
+        } else if (FAILED(dxgi_factory->CreateSwapChainForHwnd(direct_queue, surface_hwnd,
+                                                               &swap_chain_desc, nullptr, nullptr,
+                                                               &swap_chain_1))) {
           REXUI_FAIL(SurfacePaintConnectResult::kFailure,
                      "D3D12Presenter: Failed to create a swap chain for the HWND");
         }
@@ -155,6 +169,10 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
     // Any failure from here on must call DestroySwapChain before returning.
     paint_context_.swap_chain_width = new_swap_chain_width;
     paint_context_.swap_chain_height = new_swap_chain_height;
+    if (paint_context_.frame_generation) {
+      paint_context_.frame_generation->SetSwapChainSize(new_swap_chain_width,
+                                                        new_swap_chain_height, kSwapChainFormat);
+    }
     paint_context_.swap_chain_allows_tearing =
         (swap_chain_desc.Flags & DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING) != 0;
     for (u32 i = 0; i < PaintContext::kSwapChainBufferCount; ++i) {
@@ -247,6 +265,10 @@ void D3D12Presenter::PaintContext::DestroySwapChain() {
     return;
   }
   AwaitSwapChainUsageCompletion();
+  if (frame_generation) {
+    frame_generation->ReleaseSwapChainResources();
+    frame_generation = nullptr;
+  }
   for (Microsoft::WRL::ComPtr<ID3D12Resource>& swap_chain_buffer_ref : swap_chain_buffers) {
     swap_chain_buffer_ref.Reset();
   }
@@ -281,6 +303,12 @@ Presenter::PaintResult D3D12Presenter::DriverPaintAndPresent(bool execute_ui_dra
   bool back_buffer_bound = false;
   bool back_buffer_clear_needed = true;
   constexpr f32 kBackBufferClearColor[] = {0.0f, 0.0f, 0.0f, 1.0f};
+
+  // Where the guest image lands in the back buffer, for frame generation.
+  i32 generation_rect_x = 0;
+  i32 generation_rect_y = 0;
+  u32 generation_rect_width = paint_context_.swap_chain_width;
+  u32 generation_rect_height = paint_context_.swap_chain_height;
 
   GuestOutputProperties guest_output_properties;
   GuestOutputPaintConfig guest_output_paint_config;
@@ -597,6 +625,13 @@ Presenter::PaintResult D3D12Presenter::DriverPaintAndPresent(bool execute_ui_dra
         }
       }
 
+      generation_rect_x = guest_output_flow.output_x;
+      generation_rect_y = guest_output_flow.output_y;
+      generation_rect_width =
+          guest_output_flow.effect_output_sizes[guest_output_flow.effect_count - 1].first;
+      generation_rect_height =
+          guest_output_flow.effect_output_sizes[guest_output_flow.effect_count - 1].second;
+
       if (guest_output_flow.letterbox_clear_rectangle_count) {
         D3D12_RECT letterbox_clear_d3d12_rectangles[GuestOutputPaintFlow::kMaxClearRectangles];
         for (size_t i = 0; i < guest_output_flow.letterbox_clear_rectangle_count; ++i) {
@@ -688,7 +723,12 @@ Presenter::PaintResult D3D12Presenter::DriverPaintAndPresent(bool execute_ui_dra
         DXGI_PRESENT_RESTART | (present_sync.allow_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0);
   }
   HRESULT present_result =
-      paint_context_.swap_chain->Present(present_sync.sync_interval, present_flags);
+      paint_context_.frame_generation
+          ? paint_context_.frame_generation->ConfigureAndPresent(
+                paint_context_.swap_chain.Get(), generation_rect_x, generation_rect_y,
+                generation_rect_width, generation_rect_height, present_sync.sync_interval,
+                present_flags)
+          : paint_context_.swap_chain->Present(present_sync.sync_interval, present_flags);
   // Present may enqueue work internally even when it fails.
   paint_context_.present_submission_tracker.NextSubmission();
   switch (present_result) {

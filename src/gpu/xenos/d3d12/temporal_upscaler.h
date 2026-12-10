@@ -15,6 +15,7 @@
 
 #include <rex/types.h>
 #include "gpu/xenos/host/d3d12/d3d12_api.h"
+#include "gpu/xenos/host/d3d12/ffx_frame_generation.h"
 
 struct NVSDK_NGX_Handle;
 struct NVSDK_NGX_Parameter;
@@ -109,6 +110,17 @@ class TemporalUpscaler {
   bool GetUpscaleOutputSize(u32 width, u32 height, u32& output_width_out,
                             u32& output_height_out) const;
   void Run(u32 depth_fetch, u32 motion_fetch);
+  // Motion vectors from the title's texture to motion_vectors_ (R16G16_FLOAT, render pixels).
+  bool ConvertMotionVectors(ID3D12Resource* motion_source, u32 width, u32 height);
+  // Without DLSS: only the motion vectors, for frame generation.
+  bool EnsureMotionVectors(u32 width, u32 height);
+  void RunFrameGenerationOnly(u32 depth_fetch, u32 motion_fetch);
+  // Gives the frame's depth, motion vectors and camera to AMD frame generation, if it is on.
+  void PrepareFrameGeneration(ID3D12Resource* depth, u32 width, u32 height, f32 jitter_x,
+                              f32 jitter_y, bool reset);
+  // Camera of a view-projection matrix (row vectors), false if it does not look like one.
+  static bool DecomposeViewProjection(const f32* matrix,
+                                      gpu::d3d12::FfxFrameGeneration::PrepareInputs& inputs);
   // While the memory trace runs, the motion vectors DLSS gets and its input image are written to
   // dlss_dump_motion.bin and dlss_dump_scene.bin in the working directory, once per trace.
   void DumpForTrace(ID3D12Resource* scene, D3D12_RESOURCE_STATES* scene_state);
@@ -127,6 +139,8 @@ class TemporalUpscaler {
   u64 frame_index_ = 0;
   u64 last_evaluated_frame_ = 0;
   bool evaluated_ = false;
+  u64 frame_generation_frames_ = 0;
+  u64 frame_generation_last_frame_ = 0;
   bool dump_armed_ = true;
   bool dump_pending_ = false;
   u64 dump_submission_ = 0;

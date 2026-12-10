@@ -375,7 +375,11 @@ void TemporalUpscaler::OnDraw(const D3D12Shader* pixel_shader) {
     return;
   }
   const D3D12Settings& settings = command_processor_.GetD3D12Settings();
-  if (settings.dlss.Get() == "off") {
+  // The draw after which the scene is complete serves DLSS and frame generation alike.
+  const bool dlss_on = settings.dlss.Get() != "off";
+  const bool frame_generation_on =
+      command_processor_.GetD3D12Provider().GetFrameGeneration().WantsPrepare();
+  if (!dlss_on && !frame_generation_on) {
     return;
   }
   const auto& trigger = settings.dlss_after_pixel_shader;
@@ -400,7 +404,150 @@ void TemporalUpscaler::OnDraw(const D3D12Shader* pixel_shader) {
     }
     return;
   }
-  Run(static_cast<u32>(depth_fetch), static_cast<u32>(motion_fetch));
+  if (dlss_on && InitializeNgx()) {
+    Run(static_cast<u32>(depth_fetch), static_cast<u32>(motion_fetch));
+  } else if (frame_generation_on) {
+    RunFrameGenerationOnly(static_cast<u32>(depth_fetch), static_cast<u32>(motion_fetch));
+  }
+}
+
+bool TemporalUpscaler::EnsureMotionVectors(u32 width, u32 height) {
+  if (motion_vectors_ && targets_width_ == width && targets_height_ == height) {
+    return true;
+  }
+  if (motion_vectors_) {
+    command_processor_.AwaitPreviousSubmissions();
+  }
+  ReleaseTargets();
+  D3D12_RESOURCE_DESC desc = {};
+  desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+  desc.Width = width;
+  desc.Height = height;
+  desc.DepthOrArraySize = 1;
+  desc.MipLevels = 1;
+  desc.Format = DXGI_FORMAT_R16G16_FLOAT;
+  desc.SampleDesc.Count = 1;
+  desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  motion_vectors_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  if (FAILED(command_processor_.GetD3D12Provider().GetDevice()->CreateCommittedResource(
+          &gpu::d3d12::objects::kHeapPropertiesDefault, D3D12_HEAP_FLAG_NONE, &desc,
+          motion_vectors_state_, nullptr, IID_PPV_ARGS(&motion_vectors_)))) {
+    REXGPU_ERROR("Frame generation: creating the {}x{} motion vector texture failed", width,
+                 height);
+    return false;
+  }
+  motion_vectors_->SetName(L"Frame Generation Motion Vectors");
+  targets_width_ = width;
+  targets_height_ = height;
+  return true;
+}
+
+void TemporalUpscaler::RunFrameGenerationOnly(u32 depth_fetch, u32 motion_fetch) {
+  if (!InitializeConversionPass()) {
+    return;
+  }
+  constexpr D3D12_RESOURCE_STATES kTextureState =
+      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+  u32 width, height, motion_width, motion_height;
+  ID3D12Resource* depth =
+      texture_cache_.RequestActiveTexture(depth_fetch, kTextureState, width, height);
+  ID3D12Resource* motion_source = texture_cache_.RequestActiveTexture(
+      motion_fetch, kTextureState, motion_width, motion_height);
+  if (!depth || !motion_source || !width || !height) {
+    if (!warned_inputs_) {
+      warned_inputs_ = true;
+      REXGPU_WARN("Frame generation: the draw has no texture at fetch constant {} (depth) or {} "
+                  "(motion)",
+                  depth_fetch, motion_fetch);
+    }
+    return;
+  }
+  // DLSS targets are dropped: only the motion vectors are needed here.
+  if (output_) {
+    command_processor_.AwaitPreviousSubmissions();
+    ReleaseTargets();
+  }
+  if (!EnsureMotionVectors(width, height)) {
+    return;
+  }
+  if (!ConvertMotionVectors(motion_source, width, height)) {
+    return;
+  }
+  const bool reset = !frame_generation_frames_ ||
+                     frame_index_ - frame_generation_last_frame_ > kMaxSwapsBetweenEvaluations;
+  PrepareFrameGeneration(depth, width, height, 0.0f, 0.0f, reset);
+}
+
+void TemporalUpscaler::PrepareFrameGeneration(ID3D12Resource* depth, u32 width, u32 height,
+                                              f32 jitter_x, f32 jitter_y, bool reset) {
+  gpu::d3d12::FfxFrameGeneration& frame_generation =
+      command_processor_.GetD3D12Provider().GetFrameGeneration();
+  if (!frame_generation.WantsPrepare()) {
+    return;
+  }
+  ++frame_generation_frames_;
+  frame_generation_last_frame_ = frame_index_;
+  gpu::d3d12::FfxFrameGeneration::PrepareInputs inputs = {};
+  inputs.depth = depth;
+  inputs.motion_vectors = motion_vectors_;
+  inputs.render_width = width;
+  inputs.render_height = height;
+  inputs.jitter_x = jitter_x;
+  inputs.jitter_y = jitter_y;
+  inputs.reset = reset;
+  f32 matrix[16];
+  if (command_processor_.GetCameraViewProjection(matrix)) {
+    inputs.camera_valid = DecomposeViewProjection(matrix, inputs);
+  }
+  command_processor_.GetDeferredCommandList().ExecuteCallback(
+      [&frame_generation, inputs](ID3D12GraphicsCommandList* d3d_command_list) {
+        frame_generation.Prepare(d3d_command_list, inputs);
+      });
+  command_processor_.InvalidateCommandListStateAfterCallback();
+}
+
+bool TemporalUpscaler::DecomposeViewProjection(
+    const f32* m, gpu::d3d12::FfxFrameGeneration::PrepareInputs& inputs) {
+  // Row vectors, rows 0 to 2 rotate (and project), row 3 translates; clip w is view depth.
+  auto column = [m](u32 c, f32* out) {
+    for (u32 r = 0; r < 3; ++r) {
+      out[r] = m[r * 4 + c];
+    }
+  };
+  auto length = [](const f32* v) { return std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]); };
+  f32 x[3], y[3], z[3], w[3];
+  column(0, x);
+  column(1, y);
+  column(2, z);
+  column(3, w);
+  const f32 px = length(x), py = length(y), pz = length(z), pw = length(w);
+  if (px <= 0.0f || py <= 0.0f || pw <= 0.0f) {
+    return false;
+  }
+  // w_clip = s * z_view and z_clip = A * z_view + B (Direct3D: z_clip / w_clip is 0 at the near
+  // plane, 1 at the far one).
+  const f32 s = pw, big_a = pz;
+  const f32 big_b = m[14] - big_a * (m[15] / s);
+  if (big_a <= s) {
+    return false;
+  }
+  const f32 near_plane = -big_b / big_a;
+  const f32 far_plane = big_b / (s - big_a);
+  if (!(near_plane > 0.0f) || !(far_plane > near_plane)) {
+    return false;
+  }
+  inputs.camera_near = near_plane;
+  inputs.camera_far = far_plane;
+  inputs.camera_fov_vertical = 2.0f * std::atan(s / py);
+  const f32 tx = m[12] / px, ty = m[13] / py, tz = m[15] / pw;
+  for (u32 i = 0; i < 3; ++i) {
+    inputs.camera_right[i] = x[i] / px;
+    inputs.camera_up[i] = y[i] / py;
+    inputs.camera_forward[i] = w[i] / pw;
+    inputs.camera_position[i] =
+        -(inputs.camera_right[i] * tx + inputs.camera_up[i] * ty + inputs.camera_forward[i] * tz);
+  }
+  return true;
 }
 
 bool TemporalUpscaler::InitializeConversionPass() {
@@ -928,8 +1075,74 @@ void TemporalUpscaler::ReleaseCounters() {
   }
 }
 
+bool TemporalUpscaler::ConvertMotionVectors(ID3D12Resource* motion_source, u32 width,
+                                            u32 height) {
+  // Motion vectors: title encoding to pixels toward the previous frame.
+  const D3D12Settings& settings = command_processor_.GetD3D12Settings();
+  DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+  gpu::d3d12::objects::DescriptorCPUGPUHandlePair descriptors[2];
+  if (!command_processor_.RequestOneUseSingleViewDescriptors(2, descriptors)) {
+    return false;
+  }
+  ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
+  D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+  srv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+  D3D12_RESOURCE_DESC motion_source_desc = motion_source->GetDesc();
+  switch (motion_source_desc.Format) {
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+      srv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+      break;
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
+      srv_desc.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
+      break;
+    default:
+      srv_desc.Format = motion_source_desc.Format;
+      break;
+  }
+  srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+  srv_desc.Texture2DArray.MostDetailedMip = 0;
+  srv_desc.Texture2DArray.MipLevels = 1;
+  srv_desc.Texture2DArray.FirstArraySlice = 0;
+  srv_desc.Texture2DArray.ArraySize = 1;
+  device->CreateShaderResourceView(motion_source, &srv_desc, descriptors[0].first);
+  D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
+  uav_desc.Format = DXGI_FORMAT_R16G16_FLOAT;
+  uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+  device->CreateUnorderedAccessView(motion_vectors_, nullptr, &uav_desc, descriptors[1].first);
+
+  const f32 scale_x = f32(texture_cache_.GetDrawResolutionScaleX());
+  const f32 scale_y = f32(texture_cache_.GetDrawResolutionScaleY());
+  ConversionConstants constants = {};
+  constants.scale[0] = f32(settings.dlss_motion_scale_x.Get()) * scale_x;
+  constants.scale[1] = f32(settings.dlss_motion_scale_y.Get()) * scale_y;
+  constants.bias = f32(settings.dlss_motion_bias.Get());
+  constants.swap_xy = settings.dlss_motion_swap_xy.Get() ? 1 : 0;
+  constants.width = width;
+  constants.height = height;
+  constants.reject_extremes = settings.dlss_motion_reject_extremes.Get() ? 1 : 0;
+  constants.dead_zone = settings.dlss_motion_dead_zone.Get() ? 1 : 0;
+
+  command_processor_.PushTransitionBarrier(motion_vectors_, motion_vectors_state_,
+                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  motion_vectors_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  command_list.D3DSetComputeRootSignature(conversion_root_signature_);
+  command_list.D3DSetComputeRootDescriptorTable(0, descriptors[0].second);
+  command_list.D3DSetComputeRootDescriptorTable(1, descriptors[1].second);
+  command_list.D3DSetComputeRoot32BitConstants(2, sizeof(constants) / sizeof(u32), &constants, 0);
+  command_processor_.SetExternalPipeline(conversion_pipeline_);
+  command_processor_.SubmitBarriers();
+  command_list.D3DDispatch((width + 7) / 8, (height + 7) / 8, 1);
+  command_processor_.PushTransitionBarrier(motion_vectors_, motion_vectors_state_,
+                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  motion_vectors_state_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  command_processor_.SubmitBarriers();
+  return true;
+}
+
 void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
-  if (!InitializeNgx() || !InitializeConversionPass()) {
+  if (!InitializeConversionPass()) {
     return;
   }
 #if REX_GPU_HAS_DLSS
@@ -1045,69 +1258,15 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
     input = scene_;
   }
 
-  // Motion vectors: title encoding to pixels toward the previous frame.
   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
-  gpu::d3d12::objects::DescriptorCPUGPUHandlePair descriptors[2];
-  if (!command_processor_.RequestOneUseSingleViewDescriptors(2, descriptors)) {
+  ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
+  if (!ConvertMotionVectors(motion_source, width, height)) {
     render_target_cache_.RequestLastDrawColorRenderTarget(0, D3D12_RESOURCE_STATE_RENDER_TARGET);
     return;
   }
-  ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
-  D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
-  srv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-  D3D12_RESOURCE_DESC motion_source_desc = motion_source->GetDesc();
-  switch (motion_source_desc.Format) {
-    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
-    case DXGI_FORMAT_R8G8B8A8_UNORM:
-      srv_desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
-      break;
-    case DXGI_FORMAT_R16G16B16A16_TYPELESS:
-      srv_desc.Format = DXGI_FORMAT_R16G16B16A16_UNORM;
-      break;
-    default:
-      srv_desc.Format = motion_source_desc.Format;
-      break;
-  }
-  srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-  srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
-  srv_desc.Texture2DArray.MostDetailedMip = 0;
-  srv_desc.Texture2DArray.MipLevels = 1;
-  srv_desc.Texture2DArray.FirstArraySlice = 0;
-  srv_desc.Texture2DArray.ArraySize = 1;
-  device->CreateShaderResourceView(motion_source, &srv_desc, descriptors[0].first);
-  D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
-  uav_desc.Format = DXGI_FORMAT_R16G16_FLOAT;
-  uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
-  device->CreateUnorderedAccessView(motion_vectors_, nullptr, &uav_desc, descriptors[1].first);
-
-  const f32 scale_x = f32(texture_cache_.GetDrawResolutionScaleX());
-  const f32 scale_y = f32(texture_cache_.GetDrawResolutionScaleY());
-  ConversionConstants constants = {};
-  constants.scale[0] = f32(settings.dlss_motion_scale_x.Get()) * scale_x;
-  constants.scale[1] = f32(settings.dlss_motion_scale_y.Get()) * scale_y;
-  constants.bias = f32(settings.dlss_motion_bias.Get());
-  constants.swap_xy = settings.dlss_motion_swap_xy.Get() ? 1 : 0;
-  constants.width = width;
-  constants.height = height;
-  constants.reject_extremes = settings.dlss_motion_reject_extremes.Get() ? 1 : 0;
-  constants.dead_zone = settings.dlss_motion_dead_zone.Get() ? 1 : 0;
-
-  command_processor_.PushTransitionBarrier(motion_vectors_, motion_vectors_state_,
-                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  motion_vectors_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   command_processor_.PushTransitionBarrier(output_, output_state_,
                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   output_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-  command_list.D3DSetComputeRootSignature(conversion_root_signature_);
-  command_list.D3DSetComputeRootDescriptorTable(0, descriptors[0].second);
-  command_list.D3DSetComputeRootDescriptorTable(1, descriptors[1].second);
-  command_list.D3DSetComputeRoot32BitConstants(2, sizeof(constants) / sizeof(u32), &constants, 0);
-  command_processor_.SetExternalPipeline(conversion_pipeline_);
-  command_processor_.SubmitBarriers();
-  command_list.D3DDispatch((width + 7) / 8, (height + 7) / 8, 1);
-  command_processor_.PushTransitionBarrier(motion_vectors_, motion_vectors_state_,
-                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  motion_vectors_state_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   command_processor_.SubmitBarriers();
   DumpForTrace(input, input == scene_ ? &scene_state_ : nullptr);
 
@@ -1132,6 +1291,8 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
   }
   jitter_x *= f32(settings.dlss_jitter_scale_x.Get());
   jitter_y *= f32(settings.dlss_jitter_scale_y.Get());
+  // Frame generation reads the same depth and motion vectors, at the render resolution.
+  PrepareFrameGeneration(depth, width, height, jitter_x, jitter_y, reset);
   ++stats_evaluations_;
   stats_resets_ += reset ? 1 : 0;
   if (stats_evaluations_ == 1) {
