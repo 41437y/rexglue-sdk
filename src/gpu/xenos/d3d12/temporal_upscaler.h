@@ -76,6 +76,14 @@ class TemporalUpscaler {
                                  u32 front_buffer_width, u32 front_buffer_height,
                                  D3D12_SHADER_RESOURCE_VIEW_DESC& srv_out, u32& width_out,
                                  u32& height_out);
+  /**
+   * Whether the title draws the scene DLSS works on: jitter only helps then, and elsewhere (menus,
+   * loading screens) it would shake the image. A frame without the scene keeps the jitter for a
+   * few swaps, as a title may present a frame several times.
+   */
+  bool WantsJitter() const {
+    return evaluated_ && frame_index_ - last_evaluated_frame_ <= kJitterGraceSwaps;
+  }
   /** Number of jitter phases for the current output to render ratio. */
   u32 GetJitterPhaseCount() const { return jitter_phase_count_; }
   /** Releases everything, with the GPU idle. */
@@ -85,6 +93,7 @@ class TemporalUpscaler {
   bool InitializeNgx();
   bool InitializeConversionPass();
   bool InitializeComposePass();
+  bool InitializeDownsamplePass();
   bool EnsureTargets(u32 width, u32 height, u32 output_width, u32 output_height,
                      DXGI_FORMAT output_format, bool upscale);
   void ReleaseTargets();
@@ -108,6 +117,7 @@ class TemporalUpscaler {
   bool evaluated_this_frame_ = false;
   u64 frame_index_ = 0;
   u64 last_evaluated_frame_ = 0;
+  bool evaluated_ = false;
   u32 stats_evaluations_ = 0;
   u32 stats_resets_ = 0;
   u64 stats_first_frame_ = 0;
@@ -128,6 +138,7 @@ class TemporalUpscaler {
   u32 feature_output_height_ = 0;
   u32 feature_flags_ = 0;
   u32 jitter_phase_count_ = 16;
+  static constexpr u64 kJitterGraceSwaps = 8;
 
   ID3D12RootSignature* conversion_root_signature_ = nullptr;
   ID3D12PipelineState* conversion_pipeline_ = nullptr;
@@ -157,6 +168,10 @@ class TemporalUpscaler {
   bool compose_ready_ = false;
   ID3D12RootSignature* compose_root_signature_ = nullptr;
   ID3D12PipelineState* compose_pipeline_ = nullptr;
+  bool downsample_tried_ = false;
+  bool downsample_ready_ = false;
+  ID3D12RootSignature* downsample_root_signature_ = nullptr;
+  ID3D12PipelineState* downsample_pipeline_ = nullptr;
 
   // Pixel counts of the HUD test, read back a few frames later: they tell whether the render target
   // and the front buffer have their red and blue in the same order, and how much is HUD.

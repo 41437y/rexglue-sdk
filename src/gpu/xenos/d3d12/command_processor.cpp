@@ -2053,6 +2053,15 @@ void D3D12CommandProcessor::AdvanceTemporalJitter() {
     temporal_jitter_index_ = 0;
     return;
   }
+  // With DLSS alone asking for it, jitter only where DLSS gets the scene: elsewhere (menus,
+  // loading screens) nothing would steady the image. The scene draw is found without jitter, so
+  // DLSS still starts.
+  if (!GetD3D12Settings().temporal_jitter.Get() && temporal_upscaler_ &&
+      !temporal_upscaler_->WantsJitter()) {
+    temporal_jitter_[0] = 0.0f;
+    temporal_jitter_[1] = 0.0f;
+    return;
+  }
   // 16 phases cover the pixel well for 1:1; DLSS upscaling asks for more (8 per output pixel of
   // each render pixel). Index 0 of the Halton sequence is 0 for every base, so start at 1.
   const u32 phase_count = temporal_upscaler_ ? temporal_upscaler_->GetJitterPhaseCount() : 16;

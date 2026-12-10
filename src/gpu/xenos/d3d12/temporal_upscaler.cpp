@@ -135,6 +135,29 @@ static_assert(sizeof(ComposeConstants) == 8 * sizeof(u32));
 
 constexpr DXGI_FORMAT kComposedFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
+/**
+ * dlss = upscale: the DLSS image brought back to the render resolution, for the render target.
+ * What the title draws after the scene (HUD, full screen effects) then lands on a steady image,
+ * not on the jittered one, and a front buffer pixel taken instead of the DLSS image does not
+ * shake. A bilinear tap at the render pixel center averages the 2x2 output pixels at 2x.
+ */
+constexpr char kDownsampleShaderSource[] = R"(
+Texture2D<float4> upscaled : register(t0);
+RWTexture2D<float4> dest : register(u0);
+SamplerState linear_clamp : register(s0);
+cbuffer constants : register(b0) {
+  uint2 render_size;
+};
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+  if (id.x >= render_size.x || id.y >= render_size.y) {
+    return;
+  }
+  float2 uv = (float2(id.xy) + 0.5) / float2(render_size);
+  dest[id.xy] = upscaled.SampleLevel(linear_clamp, uv, 0.0);
+}
+)";
+
 [[maybe_unused]] constexpr u64 kMaxSwapsBetweenEvaluations = 4;
 
 struct [[maybe_unused]] ConversionConstants {
@@ -448,6 +471,95 @@ bool TemporalUpscaler::InitializeComposePass() {
   return compose_ready_;
 }
 
+bool TemporalUpscaler::InitializeDownsamplePass() {
+  if (downsample_tried_) {
+    return downsample_ready_;
+  }
+  downsample_tried_ = true;
+  ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
+  HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
+  if (!compiler) {
+    return false;
+  }
+  auto compile = reinterpret_cast<D3DCompileFunction>(
+      reinterpret_cast<void*>(GetProcAddress(compiler, "D3DCompile")));
+  ID3DBlob* code = nullptr;
+  ID3DBlob* errors = nullptr;
+  HRESULT compiled =
+      compile ? compile(kDownsampleShaderSource, sizeof(kDownsampleShaderSource) - 1,
+                        "dlss_downsample", nullptr, nullptr, "main", "cs_5_0",
+                        (1 << 15) /* D3DCOMPILE_OPTIMIZATION_LEVEL3 */, 0, &code, &errors)
+              : E_FAIL;
+  if (errors) {
+    if (FAILED(compiled)) {
+      REXGPU_ERROR("DLSS: compiling the downsampling pass failed: {}",
+                   static_cast<const char*>(errors->GetBufferPointer()));
+    }
+    errors->Release();
+  }
+  if (FAILED(compiled) || !code) {
+    if (code) {
+      code->Release();
+    }
+    FreeLibrary(compiler);
+    return false;
+  }
+  D3D12_DESCRIPTOR_RANGE ranges[2] = {};
+  ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+  ranges[0].NumDescriptors = 1;
+  ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+  ranges[1].NumDescriptors = 1;
+  D3D12_ROOT_PARAMETER parameters[3] = {};
+  for (u32 i = 0; i < 2; ++i) {
+    parameters[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    parameters[i].DescriptorTable.NumDescriptorRanges = 1;
+    parameters[i].DescriptorTable.pDescriptorRanges = &ranges[i];
+    parameters[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  }
+  parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+  parameters[2].Constants.Num32BitValues = 2;
+  parameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  D3D12_STATIC_SAMPLER_DESC sampler = {};
+  sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+  sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+  sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+  sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+  sampler.MaxLOD = D3D12_FLOAT32_MAX;
+  sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  D3D12_ROOT_SIGNATURE_DESC root_signature_desc = {};
+  root_signature_desc.NumParameters = 3;
+  root_signature_desc.pParameters = parameters;
+  root_signature_desc.NumStaticSamplers = 1;
+  root_signature_desc.pStaticSamplers = &sampler;
+  ID3DBlob* blob = nullptr;
+  ID3DBlob* blob_errors = nullptr;
+  if (SUCCEEDED(D3D12SerializeRootSignature(&root_signature_desc, D3D_ROOT_SIGNATURE_VERSION_1,
+                                            &blob, &blob_errors))) {
+    device->CreateRootSignature(0, blob->GetBufferPointer(), blob->GetBufferSize(),
+                                IID_PPV_ARGS(&downsample_root_signature_));
+  }
+  if (blob) {
+    blob->Release();
+  }
+  if (blob_errors) {
+    blob_errors->Release();
+  }
+  if (downsample_root_signature_) {
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline_desc = {};
+    pipeline_desc.pRootSignature = downsample_root_signature_;
+    pipeline_desc.CS.pShaderBytecode = code->GetBufferPointer();
+    pipeline_desc.CS.BytecodeLength = code->GetBufferSize();
+    device->CreateComputePipelineState(&pipeline_desc, IID_PPV_ARGS(&downsample_pipeline_));
+  }
+  code->Release();
+  FreeLibrary(compiler);
+  downsample_ready_ = downsample_root_signature_ && downsample_pipeline_;
+  if (!downsample_ready_) {
+    REXGPU_ERROR("DLSS: creating the downsampling pass failed");
+  }
+  return downsample_ready_;
+}
+
 bool TemporalUpscaler::InitializeNgx() {
   if (ngx_tried_) {
     return ngx_ready_;
@@ -542,12 +654,10 @@ bool TemporalUpscaler::EnsureTargets(u32 width, u32 height, u32 output_width,
   }
   if (upscale) {
     desc.Format = output_format;
-    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
     if (!create(scene_, scene_state_, D3D12_RESOURCE_STATE_COPY_DEST, L"DLSS Scene")) {
       ReleaseTargets();
       return false;
     }
-    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     desc.Width = output_width;
     desc.Height = output_height;
     desc.Format = kComposedFormat;
@@ -751,7 +861,7 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
   }
   u32 output_width, output_height;
   const bool upscale = GetUpscaleOutputSize(width, height, output_width, output_height) &&
-                       InitializeComposePass();
+                       InitializeComposePass() && InitializeDownsamplePass();
   if (!upscale) {
     output_width = width;
     output_height = height;
@@ -887,8 +997,10 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
   // DLSS itself, on the real command list.
   // A title may present each of its frames several times (30 frames per second over 60 swaps), so
   // only a long gap, such as a loading screen, means that the history is stale.
-  bool reset = recreate || frame_index_ - last_evaluated_frame_ > kMaxSwapsBetweenEvaluations;
+  bool reset = recreate || !evaluated_ ||
+               frame_index_ - last_evaluated_frame_ > kMaxSwapsBetweenEvaluations;
   last_evaluated_frame_ = frame_index_;
+  evaluated_ = true;
   f32 jitter_x, jitter_y;
   command_processor_.GetTemporalJitter(jitter_x, jitter_y);
   if (settings.dlss_jitter_negate.Get()) {
@@ -977,10 +1089,55 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
   command_processor_.InvalidateCommandListStateAfterCallback();
 
   if (upscale) {
-    // Composed with the HUD at the frame swap.
+    // The DLSS image, brought back to the render resolution, into scene_ and the render target:
+    // the title then draws its HUD on a steady image, and scene_ holds what the render target has
+    // before the HUD, for the test at the swap. The full size image is composed at the swap.
     command_processor_.PushTransitionBarrier(output_, output_state_,
                                              D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     output_state_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    command_processor_.PushTransitionBarrier(scene_, scene_state_,
+                                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    scene_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    gpu::d3d12::objects::DescriptorCPUGPUHandlePair downsample_descriptors[2];
+    if (command_processor_.RequestOneUseSingleViewDescriptors(2, downsample_descriptors)) {
+      D3D12_SHADER_RESOURCE_VIEW_DESC downsample_srv = {};
+      downsample_srv.Format = output_format;
+      downsample_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+      downsample_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+      downsample_srv.Texture2D.MipLevels = 1;
+      device->CreateShaderResourceView(output_, &downsample_srv, downsample_descriptors[0].first);
+      D3D12_UNORDERED_ACCESS_VIEW_DESC downsample_uav = {};
+      downsample_uav.Format = output_format;
+      downsample_uav.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+      device->CreateUnorderedAccessView(scene_, nullptr, &downsample_uav,
+                                        downsample_descriptors[1].first);
+      const u32 render_size[2] = {width, height};
+      command_list.D3DSetComputeRootSignature(downsample_root_signature_);
+      command_list.D3DSetComputeRootDescriptorTable(0, downsample_descriptors[0].second);
+      command_list.D3DSetComputeRootDescriptorTable(1, downsample_descriptors[1].second);
+      command_list.D3DSetComputeRoot32BitConstants(2, 2, render_size, 0);
+      command_processor_.SetExternalPipeline(downsample_pipeline_);
+      command_processor_.SubmitBarriers();
+      command_list.D3DDispatch((width + 7) / 8, (height + 7) / 8, 1);
+      command_processor_.PushTransitionBarrier(scene_, scene_state_,
+                                               D3D12_RESOURCE_STATE_COPY_SOURCE);
+      scene_state_ = D3D12_RESOURCE_STATE_COPY_SOURCE;
+      render_target_cache_.RequestLastDrawColorRenderTarget(0, D3D12_RESOURCE_STATE_COPY_DEST);
+      command_processor_.SubmitBarriers();
+      D3D12_TEXTURE_COPY_LOCATION steady_dest = {};
+      steady_dest.pResource = color;
+      steady_dest.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+      D3D12_TEXTURE_COPY_LOCATION steady_source = {};
+      steady_source.pResource = scene_;
+      steady_source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+      D3D12_BOX steady_box = {0, 0, 0, width, height, 1};
+      command_list.D3DCopyTextureRegion(&steady_dest, 0, 0, 0, &steady_source, &steady_box);
+      render_target_cache_.RequestLastDrawColorRenderTarget(0,
+                                                            D3D12_RESOURCE_STATE_RENDER_TARGET);
+    }
+    command_processor_.PushTransitionBarrier(scene_, scene_state_,
+                                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    scene_state_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     command_processor_.SubmitBarriers();
     upscaled_frame_ = frame_index_;
     upscaled_width_ = width;
@@ -1162,6 +1319,10 @@ void TemporalUpscaler::Shutdown() {
   ReleaseCounters();
   counters_failed_ = false;
   gpu::d3d12::objects::ReleaseAndNull(compose_pipeline_);
+  gpu::d3d12::objects::ReleaseAndNull(downsample_pipeline_);
+  gpu::d3d12::objects::ReleaseAndNull(downsample_root_signature_);
+  downsample_tried_ = false;
+  downsample_ready_ = false;
   gpu::d3d12::objects::ReleaseAndNull(compose_root_signature_);
   compose_tried_ = false;
   compose_ready_ = false;
