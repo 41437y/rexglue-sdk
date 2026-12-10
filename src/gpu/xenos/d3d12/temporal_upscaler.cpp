@@ -1003,6 +1003,12 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
   evaluated_ = true;
   f32 jitter_x, jitter_y;
   command_processor_.GetTemporalJitter(jitter_x, jitter_y);
+  if (!command_processor_.GetJitteredDrawsThisFrame()) {
+    // The scene was drawn without the jitter (no MSAA, for instance): telling DLSS otherwise makes
+    // it shift the image back and forth.
+    jitter_x = 0.0f;
+    jitter_y = 0.0f;
+  }
   if (settings.dlss_jitter_negate.Get()) {
     jitter_x = -jitter_x;
     jitter_y = -jitter_y;

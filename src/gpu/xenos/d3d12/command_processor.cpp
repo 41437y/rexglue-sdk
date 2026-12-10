@@ -2081,6 +2081,7 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
   if (temporal_upscaler_) {
     temporal_upscaler_->OnSwap();
   }
+  jittered_draws_this_frame_ = 0;
   AdvanceTemporalJitter();
 
   if (!graphics_system_)
@@ -3719,6 +3720,7 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
           2.0f * temporal_jitter_[0] / static_cast<f32>(viewport_info.xy_extent[0]);
       current_draw_jitter_ndc_[1] =
           -2.0f * temporal_jitter_[1] / static_cast<f32>(viewport_info.xy_extent[1]);
+      ++jittered_draws_this_frame_;
     }
   }
   if (IsMemoryTraceActive() && normalized_depth_control.z_enable) {

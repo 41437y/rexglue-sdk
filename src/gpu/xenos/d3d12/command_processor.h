@@ -56,6 +56,12 @@ class D3D12CommandProcessor : public CommandProcessor {
     y_out = temporal_jitter_[1];
   }
   /**
+   * Number of draws shifted by the jitter since the last swap. A scene the title draws without
+   * MSAA, for instance, gets none with temporal_jitter_msaa_only: a temporal upscaler must then
+   * take the frame as not jittered, or it shakes the image by the offset it believes is there.
+   */
+  u32 GetJitteredDrawsThisFrame() const { return jittered_draws_this_frame_; }
+  /**
    * Forgets the bindings of the command list after a callback of the deferred command list
    * (DeferredCommandList::ExecuteCallback), which may have changed any of them.
    */
@@ -498,6 +504,7 @@ class D3D12CommandProcessor : public CommandProcessor {
    */
   f32 temporal_jitter_[2] = {};
   bool current_draw_jitter_excluded_ = false;
+  u32 jittered_draws_this_frame_ = 0;
   u64 jitter_exclude_generation_ = UINT64_MAX;
   std::vector<u64> jitter_exclude_hashes_;
   u32 temporal_jitter_index_ = 0;
