@@ -320,7 +320,8 @@ u32 TemporalUpscaler::GetTextureLodBiasEighths() const {
   return static_cast<u32>(std::clamp(std::lround(bias * 8.0), 0l, 31l));
 }
 
-void TemporalUpscaler::DumpForTrace(ID3D12Resource* scene, D3D12_RESOURCE_STATES* scene_state) {
+void TemporalUpscaler::DumpForTrace(ID3D12Resource* scene, D3D12_RESOURCE_STATES* scene_state,
+                                    ID3D12Resource* depth) {
   if (!command_processor_.IsMemoryTraceActive()) {
     dump_armed_ = true;
     return;
@@ -331,9 +332,11 @@ void TemporalUpscaler::DumpForTrace(ID3D12Resource* scene, D3D12_RESOURCE_STATES
   dump_armed_ = false;
   ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
-  ID3D12Resource* sources[2] = {motion_vectors_, scene_state ? scene : nullptr};
-  D3D12_RESOURCE_STATES* states[2] = {&motion_vectors_state_, scene_state};
-  for (u32 i = 0; i < 2; ++i) {
+  D3D12_RESOURCE_STATES depth_state =
+      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+  ID3D12Resource* sources[3] = {motion_vectors_, scene_state ? scene : nullptr, depth};
+  D3D12_RESOURCE_STATES* states[3] = {&motion_vectors_state_, scene_state, &depth_state};
+  for (u32 i = 0; i < 3; ++i) {
     gpu::d3d12::objects::ReleaseAndNull(dump_buffers_[i]);
     if (!sources[i]) {
       continue;
@@ -381,8 +384,9 @@ void TemporalUpscaler::WriteTraceDump() {
     return;
   }
   dump_pending_ = false;
-  static const char* const kNames[2] = {"dlss_dump_motion.bin", "dlss_dump_scene.bin"};
-  for (u32 i = 0; i < 2; ++i) {
+  static const char* const kNames[3] = {"dlss_dump_motion.bin", "dlss_dump_scene.bin",
+                                        "dlss_dump_depth.bin"};
+  for (u32 i = 0; i < 3; ++i) {
     if (!dump_buffers_[i]) {
       continue;
     }
@@ -1465,7 +1469,7 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   output_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
   command_processor_.SubmitBarriers();
-  DumpForTrace(input, input == scene_ ? &scene_state_ : nullptr);
+  DumpForTrace(input, input == scene_ ? &scene_state_ : nullptr, depth);
 
   // DLSS itself, on the real command list.
   // A title may present each of its frames several times (30 frames per second over 60 swaps), so

@@ -141,8 +141,10 @@ class TemporalUpscaler {
   static bool DecomposeViewProjection(const f32* matrix,
                                       gpu::d3d12::FfxFrameGeneration::PrepareInputs& inputs);
   // While the memory trace runs, the motion vectors DLSS gets and its input image are written to
-  // dlss_dump_motion.bin and dlss_dump_scene.bin in the working directory, once per trace.
-  void DumpForTrace(ID3D12Resource* scene, D3D12_RESOURCE_STATES* scene_state);
+  // dlss_dump_motion.bin, dlss_dump_scene.bin and dlss_dump_depth.bin in the working directory,
+  // once per trace.
+  void DumpForTrace(ID3D12Resource* scene, D3D12_RESOURCE_STATES* scene_state,
+                    ID3D12Resource* depth);
   void WriteTraceDump();
 
   D3D12CommandProcessor& command_processor_;
@@ -172,9 +174,9 @@ class TemporalUpscaler {
   bool dump_armed_ = true;
   bool dump_pending_ = false;
   u64 dump_submission_ = 0;
-  ID3D12Resource* dump_buffers_[2] = {};
-  D3D12_PLACED_SUBRESOURCE_FOOTPRINT dump_layouts_[2] = {};
-  DXGI_FORMAT dump_formats_[2] = {};
+  ID3D12Resource* dump_buffers_[3] = {};
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT dump_layouts_[3] = {};
+  DXGI_FORMAT dump_formats_[3] = {};
   u32 stats_evaluations_ = 0;
   // Frame generation: over 600 guest frames, how many reached the trigger draw and were prepared.
   u32 stats_fg_swaps_ = 0;
