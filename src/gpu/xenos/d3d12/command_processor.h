@@ -526,7 +526,7 @@ class D3D12CommandProcessor : public CommandProcessor {
   u64 jitter_exclude_generation_ = UINT64_MAX;
   std::vector<u64> jitter_exclude_hashes_;
   u64 camera_shader_generation_ = UINT64_MAX;
-  u64 camera_shader_hash_ = 0;
+  std::vector<u64> camera_shader_hashes_;
   bool camera_captured_this_frame_ = false;
   f32 camera_view_projection_[16] = {};
   u32 temporal_jitter_index_ = 0;

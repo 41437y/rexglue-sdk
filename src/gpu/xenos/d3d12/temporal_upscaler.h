@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include <vector>
+
 #include <string>
 
 #include <rex/types.h>
@@ -125,6 +127,10 @@ class TemporalUpscaler {
   void Run(u32 depth_fetch, u32 motion_fetch);
   // Motion vectors from the title's texture to motion_vectors_ (R16G16_FLOAT, render pixels).
   bool ConvertMotionVectors(ID3D12Resource* motion_source, u32 width, u32 height);
+  // Copies the depth at the draw of dlss_depth_pixel_shader.
+  void CaptureDepth(const D3D12Shader& pixel_shader);
+  // The depth for this frame: the copy if there is one, else the texture of the trigger draw.
+  ID3D12Resource* GetDepth(u32 depth_fetch, u32& width_out, u32& height_out);
   // Without DLSS: the motion vectors only, when the scene cannot be copied.
   bool EnsureMotionVectors(u32 width, u32 height);
   void RunFrameGenerationOnly(u32 depth_fetch, u32 motion_fetch);
@@ -145,8 +151,17 @@ class TemporalUpscaler {
 
   // Parsed gpu.d3d12.dlss_after_pixel_shader.
   u64 trigger_generation_ = UINT64_MAX;
-  u64 trigger_hash_ = 0;
+  std::vector<u64> trigger_hashes_;
   bool trigger_valid_ = false;
+  // dlss_depth_pixel_shader: the depth copied at that draw, for the frame frame_index_ it was
+  // copied in.
+  u64 depth_shader_generation_ = UINT64_MAX;
+  u64 depth_shader_hash_ = 0;
+  ID3D12Resource* depth_copy_ = nullptr;
+  u32 depth_copy_width_ = 0;
+  u32 depth_copy_height_ = 0;
+  u64 depth_copy_frame_ = UINT64_MAX;
+  bool warned_depth_copy_ = false;
 
   bool evaluated_this_frame_ = false;
   u64 frame_index_ = 0;

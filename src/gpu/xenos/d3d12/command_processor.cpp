@@ -2006,12 +2006,23 @@ void D3D12CommandProcessor::CaptureCamera(const D3D12Shader& vertex_shader) {
   const auto& setting = GetD3D12Settings().frame_generation_camera_vertex_shader;
   if (setting.GetGeneration() != camera_shader_generation_) {
     camera_shader_generation_ = setting.GetGeneration();
-    const std::string& text = setting.Get();
-    camera_shader_hash_ = text.empty() ? 0 : std::strtoull(text.c_str(), nullptr, 16);
+    camera_shader_hashes_.clear();
+    std::string digits;
+    for (char ch : setting.Get() + ",") {
+      if (std::isxdigit(static_cast<unsigned char>(ch))) {
+        digits.push_back(ch);
+      } else {
+        if (!digits.empty() && digits.size() <= 16) {
+          camera_shader_hashes_.push_back(std::strtoull(digits.c_str(), nullptr, 16));
+        }
+        digits.clear();
+      }
+    }
   }
   const i32 first_constant = GetD3D12Settings().frame_generation_camera_constant.Get();
-  if (!camera_shader_hash_ || first_constant <= 0 ||
-      vertex_shader.GetUcodeDataHash() != camera_shader_hash_) {
+  if (camera_shader_hashes_.empty() || first_constant <= 0 ||
+      std::find(camera_shader_hashes_.begin(), camera_shader_hashes_.end(),
+                vertex_shader.GetUcodeDataHash()) == camera_shader_hashes_.end()) {
     return;
   }
   const auto& regs = *register_file_;

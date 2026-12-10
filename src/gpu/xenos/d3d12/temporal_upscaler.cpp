@@ -196,6 +196,28 @@ using D3DCompileFunction = HRESULT(WINAPI*)(LPCVOID data, SIZE_T size, LPCSTR so
                                             LPCSTR entry_point, LPCSTR target, UINT flags1,
                                             UINT flags2, ID3DBlob** code, ID3DBlob** errors);
 
+/** Hashes separated by commas or spaces; false if a part is not a hash. */
+bool ParseHashList(const std::string& text, std::vector<u64>& hashes_out) {
+  hashes_out.clear();
+  std::string digits;
+  for (char ch : text + ",") {
+    if (std::isxdigit(static_cast<unsigned char>(ch))) {
+      digits.push_back(ch);
+    } else if (ch == ',' || std::isspace(static_cast<unsigned char>(ch))) {
+      if (!digits.empty()) {
+        if (digits.size() > 16) {
+          return false;
+        }
+        hashes_out.push_back(std::strtoull(digits.c_str(), nullptr, 16));
+      }
+      digits.clear();
+    } else {
+      return false;
+    }
+  }
+  return !hashes_out.empty();
+}
+
 bool ParseHash(const std::string& text, u64& hash_out) {
   std::string digits;
   for (char ch : text) {
@@ -399,16 +421,18 @@ void TemporalUpscaler::OnDraw(const D3D12Shader* pixel_shader) {
   if (!dlss_on && !frame_generation_on) {
     return;
   }
+  CaptureDepth(*pixel_shader);
   const auto& trigger = settings.dlss_after_pixel_shader;
   if (trigger.GetGeneration() != trigger_generation_) {
     trigger_generation_ = trigger.GetGeneration();
-    trigger_valid_ = ParseHash(trigger.Get(), trigger_hash_);
+    trigger_valid_ = ParseHashList(trigger.Get(), trigger_hashes_);
     if (!trigger_valid_ && !trigger.Get().empty()) {
       REXGPU_WARN("DLSS: gpu.d3d12.dlss_after_pixel_shader '{}' is not a shader hash",
                   trigger.Get());
     }
   }
-  if (!trigger_valid_ || pixel_shader->GetUcodeDataHash() != trigger_hash_) {
+  if (!trigger_valid_ || std::find(trigger_hashes_.begin(), trigger_hashes_.end(),
+                                   pixel_shader->GetUcodeDataHash()) == trigger_hashes_.end()) {
     return;
   }
   evaluated_this_frame_ = true;
@@ -428,6 +452,92 @@ void TemporalUpscaler::OnDraw(const D3D12Shader* pixel_shader) {
   } else if (frame_generation_on) {
     RunFrameGenerationOnly(static_cast<u32>(depth_fetch), static_cast<u32>(motion_fetch));
   }
+}
+
+void TemporalUpscaler::CaptureDepth(const D3D12Shader& pixel_shader) {
+  const D3D12Settings& settings = command_processor_.GetD3D12Settings();
+  const auto& setting = settings.dlss_depth_pixel_shader;
+  if (setting.GetGeneration() != depth_shader_generation_) {
+    depth_shader_generation_ = setting.GetGeneration();
+    if (!ParseHash(setting.Get(), depth_shader_hash_)) {
+      depth_shader_hash_ = 0;
+    }
+  }
+  if (!depth_shader_hash_ || depth_copy_frame_ == frame_index_ ||
+      pixel_shader.GetUcodeDataHash() != depth_shader_hash_) {
+    return;
+  }
+  constexpr D3D12_RESOURCE_STATES kTextureState =
+      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+  u32 width, height;
+  ID3D12Resource* depth = texture_cache_.RequestActiveTexture(
+      static_cast<u32>(settings.dlss_depth_pixel_shader_fetch.Get()),
+      D3D12_RESOURCE_STATE_COPY_SOURCE, width, height);
+  if (!depth || !width || !height) {
+    if (!warned_depth_copy_) {
+      warned_depth_copy_ = true;
+      REXGPU_WARN("DLSS / frame generation: the draw of dlss_depth_pixel_shader has no texture at "
+                  "fetch constant {}",
+                  settings.dlss_depth_pixel_shader_fetch.Get());
+    }
+    return;
+  }
+  const D3D12_RESOURCE_DESC depth_desc = depth->GetDesc();
+  if (depth_copy_) {
+    const D3D12_RESOURCE_DESC copy_desc = depth_copy_->GetDesc();
+    if (copy_desc.Format != depth_desc.Format || copy_desc.Width != width ||
+        copy_desc.Height != height) {
+      command_processor_.AwaitPreviousSubmissions();
+      gpu::d3d12::objects::ReleaseAndNull(depth_copy_);
+    }
+  }
+  if (!depth_copy_) {
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = width;
+    desc.Height = height;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = depth_desc.Format;
+    desc.SampleDesc.Count = 1;
+    desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    if (FAILED(command_processor_.GetD3D12Provider().GetDevice()->CreateCommittedResource(
+            &gpu::d3d12::objects::kHeapPropertiesDefault, D3D12_HEAP_FLAG_NONE, &desc,
+            kTextureState, nullptr, IID_PPV_ARGS(&depth_copy_)))) {
+      REXGPU_ERROR("DLSS / frame generation: creating the {}x{} depth copy failed", width, height);
+      depth_copy_ = nullptr;
+      return;
+    }
+    depth_copy_->SetName(L"DLSS Depth Copy");
+  }
+  command_processor_.PushTransitionBarrier(depth_copy_, kTextureState,
+                                           D3D12_RESOURCE_STATE_COPY_DEST);
+  command_processor_.SubmitBarriers();
+  D3D12_TEXTURE_COPY_LOCATION dest = {};
+  dest.pResource = depth_copy_;
+  dest.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  D3D12_TEXTURE_COPY_LOCATION source = {};
+  source.pResource = depth;
+  source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  D3D12_BOX box = {0, 0, 0, width, height, 1};
+  command_processor_.GetDeferredCommandList().D3DCopyTextureRegion(&dest, 0, 0, 0, &source, &box);
+  command_processor_.PushTransitionBarrier(depth_copy_, D3D12_RESOURCE_STATE_COPY_DEST,
+                                           kTextureState);
+  command_processor_.SubmitBarriers();
+  depth_copy_width_ = width;
+  depth_copy_height_ = height;
+  depth_copy_frame_ = frame_index_;
+}
+
+ID3D12Resource* TemporalUpscaler::GetDepth(u32 depth_fetch, u32& width_out, u32& height_out) {
+  if (depth_copy_ && depth_copy_frame_ == frame_index_) {
+    width_out = depth_copy_width_;
+    height_out = depth_copy_height_;
+    return depth_copy_;
+  }
+  constexpr D3D12_RESOURCE_STATES kTextureState =
+      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+  return texture_cache_.RequestActiveTexture(depth_fetch, kTextureState, width_out, height_out);
 }
 
 bool TemporalUpscaler::EnsureMotionVectors(u32 width, u32 height) {
@@ -468,8 +578,7 @@ void TemporalUpscaler::RunFrameGenerationOnly(u32 depth_fetch, u32 motion_fetch)
   constexpr D3D12_RESOURCE_STATES kTextureState =
       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
   u32 width, height, motion_width, motion_height;
-  ID3D12Resource* depth =
-      texture_cache_.RequestActiveTexture(depth_fetch, kTextureState, width, height);
+  ID3D12Resource* depth = GetDepth(depth_fetch, width, height);
   ID3D12Resource* motion_source = texture_cache_.RequestActiveTexture(
       motion_fetch, kTextureState, motion_width, motion_height);
   if (!depth || !motion_source || !width || !height) {
@@ -1240,8 +1349,7 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
 
   u32 width, height, motion_width, motion_height;
-  ID3D12Resource* depth =
-      texture_cache_.RequestActiveTexture(depth_fetch, kTextureState, width, height);
+  ID3D12Resource* depth = GetDepth(depth_fetch, width, height);
   ID3D12Resource* motion_source = texture_cache_.RequestActiveTexture(
       motion_fetch, kTextureState, motion_width, motion_height);
   if (!depth || !motion_source || !width || !height) {
@@ -1726,6 +1834,8 @@ void TemporalUpscaler::Shutdown() {
 #endif
   ngx_tried_ = false;
   ReleaseTargets();
+  gpu::d3d12::objects::ReleaseAndNull(depth_copy_);
+  depth_copy_frame_ = UINT64_MAX;
   ReleaseCounters();
   counters_failed_ = false;
   for (ID3D12Resource*& buffer : dump_buffers_) {

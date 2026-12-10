@@ -82,7 +82,8 @@ class D3D12Settings : public SettingOwner {
               "Draw AMD's frame generation debug lines (tearing and pacing) on the image", kNoSave);
   REX_SETTING(std::string, frame_generation_camera_vertex_shader, "",
               "Vertex shader hash (16 hex digits) of a draw whose float constants hold the "
-              "current view-projection matrix, for the camera that frame generation asks for");
+              "current view-projection matrix, for the camera that frame generation asks for; "
+              "several hashes separated by commas");
   REX_SETTING(i32, frame_generation_camera_constant, 0,
               "First of the 4 float constants (rows, row vectors) of that matrix in that vertex "
               "shader, 0 for none", Range{0, 252});
@@ -100,9 +101,17 @@ class D3D12Settings : public SettingOwner {
               kNoSave);
   REX_SETTING(std::string, dlss_after_pixel_shader, "",
               "Microcode hash (16 hex digits) of the pixel shader of the guest draw after which "
-              "DLSS runs, on its first color render target, once per guest frame");
+              "DLSS and frame generation run, on its first color render target, once per guest "
+              "frame; several hashes separated by commas when the title has variants of that draw");
   REX_SETTING(i32, dlss_depth_fetch, -1,
               "Texture fetch constant of that draw that holds the scene depth", Range{-1, 31});
+  REX_SETTING(std::string, dlss_depth_pixel_shader, "",
+              "When the draw after which DLSS runs does not always read the depth: microcode hash "
+              "of the pixel shader of an earlier draw of the frame that does; its depth is copied "
+              "there and used instead");
+  REX_SETTING(i32, dlss_depth_pixel_shader_fetch, 0,
+              "Texture fetch constant of the depth in the draw of dlss_depth_pixel_shader",
+              Range{0, 31});
   REX_SETTING(i32, dlss_motion_fetch, -1,
               "Texture fetch constant of that draw that holds the motion vectors", Range{-1, 31});
   REX_SETTING(bool, dlss_motion_swap_xy, false,
