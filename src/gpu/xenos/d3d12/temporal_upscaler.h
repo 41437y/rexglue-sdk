@@ -84,6 +84,11 @@ class TemporalUpscaler {
   bool WantsJitter() const {
     return evaluated_ && frame_index_ - last_evaluated_frame_ <= kJitterGraceSwaps;
   }
+  /**
+   * Negative texture LOD bias for the scene draws, in eighths of a mip level: log2 of the output to
+   * render ratio while DLSS upscales, plus dlss_texture_lod_bias, 0 otherwise.
+   */
+  u32 GetTextureLodBiasEighths() const;
   /** Number of jitter phases for the current output to render ratio. */
   u32 GetJitterPhaseCount() const { return jitter_phase_count_; }
   /** Releases everything, with the GPU idle. */

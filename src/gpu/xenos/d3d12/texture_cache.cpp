@@ -999,8 +999,8 @@ void D3D12TextureCache::WriteSampler(SamplerParameters parameters,
   desc.AddressU = kAddressModeMap[static_cast<u32>(parameters.clamp_x)];
   desc.AddressV = kAddressModeMap[static_cast<u32>(parameters.clamp_y)];
   desc.AddressW = kAddressModeMap[static_cast<u32>(parameters.clamp_z)];
-  // LOD biasing is performed in shaders.
-  desc.MipLODBias = 0.0f;
+  // LOD biasing from the guest is performed in shaders; this is only the temporal upscaler's.
+  desc.MipLODBias = -0.125f * static_cast<f32>(parameters.lod_bias_negative_eighths);
   desc.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
   switch (parameters.border_color) {
     case xenos::BorderColor::k_ABGR_White:

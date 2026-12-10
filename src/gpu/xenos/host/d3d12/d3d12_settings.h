@@ -87,6 +87,10 @@ class D3D12Settings : public SettingOwner {
   REX_SETTING(bool, dlss_motion_swap_xy, false,
               "The motion vector texture holds the vertical motion in its first channel");
   REX_SETTING(f64, dlss_motion_bias, 0.0, "Value of a still pixel in the motion vector texture");
+  REX_SETTING(f64, dlss_texture_lod_bias, 0.0,
+              "With dlss = upscale: texture LOD bias of the scene draws added to the automatic one "
+              "(log2 of render / output, -1 at 2x); negative is sharper, positive softer",
+              Range{-2.0, 2.0});
   REX_SETTING(bool, dlss_motion_dead_zone, true,
               "8 bit motion vector textures centered on 0.5: take the two codes around it (127 and "
               "128) as no motion, as a still pixel lands on either by rounding");

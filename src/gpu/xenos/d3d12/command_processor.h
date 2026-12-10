@@ -505,6 +505,7 @@ class D3D12CommandProcessor : public CommandProcessor {
   f32 temporal_jitter_[2] = {};
   bool current_draw_jitter_excluded_ = false;
   u32 jittered_draws_this_frame_ = 0;
+  u32 current_draw_lod_bias_negative_eighths_ = 0;
   u64 jitter_exclude_generation_ = UINT64_MAX;
   std::vector<u64> jitter_exclude_hashes_;
   u32 temporal_jitter_index_ = 0;

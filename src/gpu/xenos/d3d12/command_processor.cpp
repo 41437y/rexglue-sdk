@@ -3698,6 +3698,7 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
   // instead left the last column and row partly uncovered, flickering at the screen edges.
   current_draw_jitter_ndc_[0] = 0.0f;
   current_draw_jitter_ndc_[1] = 0.0f;
+  current_draw_lod_bias_negative_eighths_ = 0;
   if ((temporal_jitter_[0] != 0.0f || temporal_jitter_[1] != 0.0f) &&
       !current_draw_jitter_excluded_ && normalized_depth_control.z_enable &&
       // Geometry already in screen space (clipping off), such as the points of the occlusion
@@ -3721,6 +3722,11 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
       current_draw_jitter_ndc_[1] =
           -2.0f * temporal_jitter_[1] / static_cast<f32>(viewport_info.xy_extent[1]);
       ++jittered_draws_this_frame_;
+      // The scene textures are sampled for the render resolution, but a temporal upscaler shows
+      // them at the output resolution: sharper mips, as DLSS asks (log2 of render / output).
+      if (temporal_upscaler_) {
+        current_draw_lod_bias_negative_eighths_ = temporal_upscaler_->GetTextureLodBiasEighths();
+      }
     }
   }
   if (IsMemoryTraceActive() && normalized_depth_control.z_enable) {
@@ -4372,6 +4378,7 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
     for (size_t i = 0; i < sampler_count_vertex; ++i) {
       D3D12TextureCache::SamplerParameters parameters =
           texture_cache_->GetSamplerParameters(samplers_vertex[i]);
+      parameters.lod_bias_negative_eighths = current_draw_lod_bias_negative_eighths_;
       if (current_samplers_vertex_[i] != parameters) {
         cbuffer_binding_descriptor_indices_vertex_.up_to_date = false;
         bindful_samplers_written_vertex_ = false;
@@ -4401,6 +4408,7 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
       for (u32 i = 0; i < sampler_count_pixel; ++i) {
         D3D12TextureCache::SamplerParameters parameters =
             texture_cache_->GetSamplerParameters((*samplers_pixel)[i]);
+        parameters.lod_bias_negative_eighths = current_draw_lod_bias_negative_eighths_;
         if (current_samplers_pixel_[i] != parameters) {
           current_samplers_pixel_[i] = parameters;
           cbuffer_binding_descriptor_indices_pixel_.up_to_date = false;

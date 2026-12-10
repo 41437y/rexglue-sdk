@@ -271,6 +271,16 @@ void TemporalUpscaler::OnSwap() {
   WriteTraceDump();
 }
 
+u32 TemporalUpscaler::GetTextureLodBiasEighths() const {
+  if (!targets_upscale_ || !targets_width_ || !WantsJitter()) {
+    return 0;
+  }
+  const f64 ratio = f64(targets_output_width_) / f64(targets_width_);
+  const f64 bias = std::log2(ratio) -
+                   command_processor_.GetD3D12Settings().dlss_texture_lod_bias.Get();
+  return static_cast<u32>(std::clamp(std::lround(bias * 8.0), 0l, 31l));
+}
+
 void TemporalUpscaler::DumpForTrace(ID3D12Resource* scene, D3D12_RESOURCE_STATES* scene_state) {
   if (!command_processor_.IsMemoryTraceActive()) {
     dump_armed_ = true;
