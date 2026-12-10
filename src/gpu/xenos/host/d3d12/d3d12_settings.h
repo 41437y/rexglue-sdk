@@ -68,7 +68,8 @@ class D3D12Settings : public SettingOwner {
   REX_SETTING(std::string, frame_generation, "off",
               "Frame generation: off, or fsr (AMD FSR frame generation, any recent GPU; needs "
               "amd_fidelityfx_loader_dx12.dll and amd_fidelityfx_framegeneration_dx12.dll next to "
-              "the executable). Applies when the swap chain is created, at the next launch");
+              "the executable). Applies when the swap chain is created, at the next launch",
+              kRequiresRestart);
   REX_SETTING(std::string, frame_generation_status, "",
               "Written by the driver, for menus: available, not_installed (the AMD DLLs are not "
               "next to the executable) or failed",
