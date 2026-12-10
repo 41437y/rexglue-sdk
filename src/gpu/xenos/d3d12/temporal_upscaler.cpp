@@ -80,6 +80,9 @@ void main(uint3 id : SV_DispatchThreadID) {
  * screen effect) and is taken from the front buffer, stretched bilinearly. Comparing with the
  * scene in both red and blue orders keeps the test right before the order is known; the counts
  * tell which order the front buffer has.
+ *
+ * With frame generation, the image without the HUD goes to hudless as well: the DLSS output, or
+ * without DLSS the scene itself (then upscaled is the scene, at the render size).
  */
 constexpr char kComposeShaderSource[] = R"(
 Texture2D<float4> front_buffer : register(t0);
@@ -87,13 +90,14 @@ Texture2D<float4> scene : register(t1);
 Texture2D<float4> upscaled : register(t2);
 RWTexture2D<float4> dest : register(u0);
 RWByteAddressBuffer counters : register(u1);
+RWTexture2D<float4> hudless : register(u2);
 cbuffer constants : register(b0) {
   uint2 output_size;
   uint2 render_size;
   float threshold;
   uint swap_red_blue;
   uint count;
-  uint padding;
+  uint write_hudless;
 };
 float Difference(float3 a, float3 b) {
   float3 d = abs(a - b);
@@ -133,6 +137,9 @@ void main(uint3 id : SV_DispatchThreadID) {
     dlss = dlss.bgra;
   }
   dest[id.xy] = lerp(dlss, front, saturate(hud));
+  if (write_hudless != 0) {
+    hudless[id.xy] = float4(dlss.rgb, 1.0);
+  }
 }
 )";
 
@@ -142,7 +149,7 @@ struct [[maybe_unused]] ComposeConstants {
   f32 threshold;
   u32 swap_red_blue;
   u32 count;
-  u32 padding;
+  u32 write_hudless;
 };
 static_assert(sizeof(ComposeConstants) == 8 * sizeof(u32));
 
@@ -405,6 +412,7 @@ void TemporalUpscaler::OnDraw(const D3D12Shader* pixel_shader) {
     return;
   }
   if (dlss_on && InitializeNgx()) {
+    frame_generation_scene_frame_ = UINT64_MAX;
     Run(static_cast<u32>(depth_fetch), static_cast<u32>(motion_fetch));
   } else if (frame_generation_on) {
     RunFrameGenerationOnly(static_cast<u32>(depth_fetch), static_cast<u32>(motion_fetch));
@@ -462,13 +470,71 @@ void TemporalUpscaler::RunFrameGenerationOnly(u32 depth_fetch, u32 motion_fetch)
     }
     return;
   }
-  // DLSS targets are dropped: only the motion vectors are needed here.
-  if (output_) {
-    command_processor_.AwaitPreviousSubmissions();
-    ReleaseTargets();
+  // The scene before the HUD, kept for the image without the HUD that frame generation gets at the
+  // swap: the render target as the trigger draw left it.
+  ID3D12Resource* color = nullptr;
+  DXGI_FORMAT scene_format = DXGI_FORMAT_UNKNOWN;
+  if (InitializeComposePass()) {
+    color = render_target_cache_.RequestLastDrawColorRenderTarget(
+        0, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    if (color) {
+      D3D12_RESOURCE_DESC color_desc = color->GetDesc();
+      scene_format = GetTypedOutputFormat(color_desc.Format);
+      if (scene_format == DXGI_FORMAT_UNKNOWN || color_desc.SampleDesc.Count != 1 ||
+          color_desc.Width < width || color_desc.Height < height) {
+        if (!warned_scene_copy_) {
+          warned_scene_copy_ = true;
+          REXGPU_WARN("Frame generation: the render target ({}x{}, format {}) cannot be copied, "
+                      "the HUD is generated with the scene",
+                      static_cast<u64>(color_desc.Width), color_desc.Height,
+                      static_cast<u32>(color_desc.Format));
+        }
+        render_target_cache_.RequestLastDrawColorRenderTarget(0,
+                                                              D3D12_RESOURCE_STATE_RENDER_TARGET);
+        color = nullptr;
+      }
+    }
   }
-  if (!EnsureMotionVectors(width, height)) {
-    return;
+  upscaled_frame_ = UINT64_MAX;
+  if (color) {
+    const bool targets_change = !output_ || !targets_upscale_ || targets_width_ != width ||
+                                targets_height_ != height || targets_output_width_ != width ||
+                                targets_output_height_ != height || output_format_ != scene_format;
+    if (targets_change && motion_vectors_) {
+      command_processor_.AwaitPreviousSubmissions();
+    }
+    if (!EnsureTargets(width, height, width, height, scene_format, true)) {
+      render_target_cache_.RequestLastDrawColorRenderTarget(0, D3D12_RESOURCE_STATE_RENDER_TARGET);
+      return;
+    }
+    command_processor_.PushTransitionBarrier(scene_, scene_state_, D3D12_RESOURCE_STATE_COPY_DEST);
+    scene_state_ = D3D12_RESOURCE_STATE_COPY_DEST;
+    command_processor_.SubmitBarriers();
+    D3D12_TEXTURE_COPY_LOCATION scene_dest = {};
+    scene_dest.pResource = scene_;
+    scene_dest.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    D3D12_TEXTURE_COPY_LOCATION scene_source = {};
+    scene_source.pResource = color;
+    scene_source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    D3D12_BOX scene_box = {0, 0, 0, width, height, 1};
+    command_processor_.GetDeferredCommandList().D3DCopyTextureRegion(&scene_dest, 0, 0, 0,
+                                                                    &scene_source, &scene_box);
+    render_target_cache_.RequestLastDrawColorRenderTarget(0, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    command_processor_.PushTransitionBarrier(scene_, scene_state_,
+                                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    scene_state_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    frame_generation_scene_frame_ = frame_index_;
+    upscaled_width_ = width;
+    upscaled_height_ = height;
+  } else {
+    // Only the motion vectors.
+    if (output_) {
+      command_processor_.AwaitPreviousSubmissions();
+      ReleaseTargets();
+    }
+    if (!EnsureMotionVectors(width, height)) {
+      return;
+    }
   }
   if (!ConvertMotionVectors(motion_source, width, height)) {
     return;
@@ -676,21 +742,25 @@ bool TemporalUpscaler::InitializeComposePass() {
   }
 
   // t0 front buffer, t1 scene, t2 DLSS output, u0 composed image (one table each), u1 counters
-  // (root view), b0 constants.
-  D3D12_DESCRIPTOR_RANGE ranges[4] = {};
-  for (u32 i = 0; i < 4; ++i) {
+  // (root view), b0 constants, u2 image without the HUD (table, parameter 6).
+  D3D12_DESCRIPTOR_RANGE ranges[5] = {};
+  for (u32 i = 0; i < 5; ++i) {
     ranges[i].RangeType = i < 3 ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
     ranges[i].NumDescriptors = 1;
-    ranges[i].BaseShaderRegister = i < 3 ? i : 0;
+    ranges[i].BaseShaderRegister = i < 3 ? i : (i == 3 ? 0 : 2);
     ranges[i].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
   }
-  D3D12_ROOT_PARAMETER parameters[6] = {};
+  D3D12_ROOT_PARAMETER parameters[7] = {};
   for (u32 i = 0; i < 4; ++i) {
     parameters[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     parameters[i].DescriptorTable.NumDescriptorRanges = 1;
     parameters[i].DescriptorTable.pDescriptorRanges = &ranges[i];
     parameters[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
   }
+  parameters[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  parameters[6].DescriptorTable.NumDescriptorRanges = 1;
+  parameters[6].DescriptorTable.pDescriptorRanges = &ranges[4];
+  parameters[6].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
   parameters[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
   parameters[4].Descriptor.ShaderRegister = 1;
   parameters[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
@@ -699,7 +769,7 @@ bool TemporalUpscaler::InitializeComposePass() {
   parameters[5].Constants.Num32BitValues = sizeof(ComposeConstants) / sizeof(u32);
   parameters[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
   D3D12_ROOT_SIGNATURE_DESC root_signature_desc = {};
-  root_signature_desc.NumParameters = 6;
+  root_signature_desc.NumParameters = 7;
   root_signature_desc.pParameters = parameters;
   ID3DBlob* root_signature_blob = nullptr;
   ID3DBlob* root_signature_errors = nullptr;
@@ -927,6 +997,11 @@ bool TemporalUpscaler::EnsureTargets(u32 width, u32 height, u32 output_width,
       ReleaseTargets();
       return false;
     }
+    if (!create(hudless_, hudless_state_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                L"Frame Generation HUD-less Image")) {
+      ReleaseTargets();
+      return false;
+    }
   }
   desc.Width = output_width;
   desc.Height = output_height;
@@ -949,6 +1024,8 @@ void TemporalUpscaler::ReleaseTargets() {
   gpu::d3d12::objects::ReleaseAndNull(output_);
   gpu::d3d12::objects::ReleaseAndNull(scene_);
   gpu::d3d12::objects::ReleaseAndNull(composed_);
+  gpu::d3d12::objects::ReleaseAndNull(hudless_);
+  frame_generation_scene_frame_ = UINT64_MAX;
   targets_width_ = 0;
   targets_height_ = 0;
   targets_output_width_ = 0;
@@ -1453,35 +1530,48 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
 #endif
 }
 
-ID3D12Resource* TemporalUpscaler::ComposeForSwap(
-    ID3D12Resource* front_buffer, const D3D12_SHADER_RESOURCE_VIEW_DESC& front_buffer_srv,
-    u32 front_buffer_width, u32 front_buffer_height, D3D12_SHADER_RESOURCE_VIEW_DESC& srv_out,
-    u32& width_out, u32& height_out) {
+bool TemporalUpscaler::ComposeForSwap(ID3D12Resource* front_buffer,
+                                      const D3D12_SHADER_RESOURCE_VIEW_DESC& front_buffer_srv,
+                                      u32 front_buffer_width, u32 front_buffer_height,
+                                      SwapImages& images_out) {
+  images_out = SwapImages();
   // OnSwap has already counted this swap: the frame just finished is frame_index_ - 1. A title
   // may present the same frame several times, which composes the same image again.
-  if (upscaled_frame_ == UINT64_MAX || !front_buffer || !composed_ || !scene_ || !output_ ||
-      frame_index_ - upscaled_frame_ > kMaxSwapsBetweenEvaluations ||
-      command_processor_.GetD3D12Settings().dlss.Get() != "upscale" || !compose_ready_) {
-    return nullptr;
+  if (!front_buffer || !composed_ || !scene_ || !output_ || !compose_ready_) {
+    return false;
   }
+  const bool frame_generation =
+      command_processor_.GetD3D12Provider().GetFrameGeneration().WantsPrepare();
+  // dlss = upscale: the DLSS image with the HUD. Frame generation without DLSS: only the scene,
+  // as the image without the HUD, and the front buffer is presented as usual.
+  const bool upscale = upscaled_frame_ != UINT64_MAX &&
+                       frame_index_ - upscaled_frame_ <= kMaxSwapsBetweenEvaluations &&
+                       command_processor_.GetD3D12Settings().dlss.Get() == "upscale";
+  const bool scene_only =
+      !upscale && frame_generation && frame_generation_scene_frame_ != UINT64_MAX &&
+      frame_index_ - frame_generation_scene_frame_ <= kMaxSwapsBetweenEvaluations;
+  if (!upscale && !scene_only) {
+    return false;
+  }
+  const bool write_hudless = frame_generation && hudless_;
   if (front_buffer_width != upscaled_width_ || front_buffer_height != upscaled_height_) {
     static bool size_warned = false;
     if (!size_warned) {
       size_warned = true;
-      REXGPU_WARN("DLSS: the front buffer ({}x{}) is not the size of the scene DLSS upscaled "
-                  "({}x{}), it is presented without DLSS",
+      REXGPU_WARN("DLSS / frame generation: the front buffer ({}x{}) is not the size of the scene "
+                  "({}x{}), it is presented as is",
                   front_buffer_width, front_buffer_height, upscaled_width_, upscaled_height_);
     }
-    return nullptr;
+    return false;
   }
   if (!EnsureCounters()) {
-    return nullptr;
+    return false;
   }
   ReadCounters();
 
-  gpu::d3d12::objects::DescriptorCPUGPUHandlePair descriptors[4];
-  if (!command_processor_.RequestOneUseSingleViewDescriptors(4, descriptors)) {
-    return nullptr;
+  gpu::d3d12::objects::DescriptorCPUGPUHandlePair descriptors[5];
+  if (!command_processor_.RequestOneUseSingleViewDescriptors(5, descriptors)) {
+    return false;
   }
   ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
   device->CreateShaderResourceView(front_buffer, &front_buffer_srv, descriptors[0].first);
@@ -1491,11 +1581,15 @@ ID3D12Resource* TemporalUpscaler::ComposeForSwap(
   srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
   srv_desc.Texture2D.MipLevels = 1;
   device->CreateShaderResourceView(scene_, &srv_desc, descriptors[1].first);
-  device->CreateShaderResourceView(output_, &srv_desc, descriptors[2].first);
+  ID3D12Resource* upscaled = upscale ? output_ : scene_;
+  device->CreateShaderResourceView(upscaled, &srv_desc, descriptors[2].first);
   D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
   uav_desc.Format = kComposedFormat;
   uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
   device->CreateUnorderedAccessView(composed_, nullptr, &uav_desc, descriptors[3].first);
+  // Without frame generation the shader writes nothing there: a null view.
+  device->CreateUnorderedAccessView(write_hudless ? hudless_ : nullptr, nullptr, &uav_desc,
+                                    descriptors[4].first);
 
   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
   // A buffer returns to the common state at the end of each submission, and each swap ends one.
@@ -1521,6 +1615,11 @@ ID3D12Resource* TemporalUpscaler::ComposeForSwap(
   command_processor_.PushTransitionBarrier(composed_, composed_state_,
                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   composed_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  if (write_hudless) {
+    command_processor_.PushTransitionBarrier(hudless_, hudless_state_,
+                                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    hudless_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  }
 
   ComposeConstants constants = {};
   constants.output_size[0] = targets_output_width_;
@@ -1530,12 +1629,14 @@ ID3D12Resource* TemporalUpscaler::ComposeForSwap(
   constants.threshold = f32(command_processor_.GetD3D12Settings().dlss_hud_threshold.Get());
   constants.swap_red_blue = swap_red_blue_ ? 1 : 0;
   constants.count = count ? 1 : 0;
+  constants.write_hudless = write_hudless ? 1 : 0;
   command_list.D3DSetComputeRootSignature(compose_root_signature_);
   for (u32 i = 0; i < 4; ++i) {
     command_list.D3DSetComputeRootDescriptorTable(i, descriptors[i].second);
   }
   command_list.D3DSetComputeRootUnorderedAccessView(4, counters_->GetGPUVirtualAddress());
   command_list.D3DSetComputeRoot32BitConstants(5, sizeof(constants) / sizeof(u32), &constants, 0);
+  command_list.D3DSetComputeRootDescriptorTable(6, descriptors[4].second);
   command_processor_.SetExternalPipeline(compose_pipeline_);
   command_processor_.SubmitBarriers();
   command_list.D3DDispatch((targets_output_width_ + 7) / 8, (targets_output_height_ + 7) / 8, 1);
@@ -1545,6 +1646,11 @@ ID3D12Resource* TemporalUpscaler::ComposeForSwap(
                                                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
   composed_state_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
                     D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+  if (write_hudless) {
+    command_processor_.PushTransitionBarrier(hudless_, hudless_state_,
+                                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    hudless_state_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  }
   if (count) {
     command_processor_.PushTransitionBarrier(counters_, counters_state_,
                                              D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -1573,14 +1679,22 @@ ID3D12Resource* TemporalUpscaler::ComposeForSwap(
     stats_sampled_ = 0;
   }
 
-  srv_out = {};
-  srv_out.Format = kComposedFormat;
-  srv_out.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
-  srv_out.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-  srv_out.Texture2D.MipLevels = 1;
-  width_out = targets_output_width_;
-  height_out = targets_output_height_;
-  return composed_;
+  D3D12_SHADER_RESOURCE_VIEW_DESC composed_srv = {};
+  composed_srv.Format = kComposedFormat;
+  composed_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  composed_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  composed_srv.Texture2D.MipLevels = 1;
+  if (upscale) {
+    images_out.composed = composed_;
+    images_out.composed_srv = composed_srv;
+    images_out.composed_width = targets_output_width_;
+    images_out.composed_height = targets_output_height_;
+  }
+  if (write_hudless) {
+    images_out.hudless = hudless_;
+    images_out.hudless_srv = composed_srv;
+  }
+  return images_out.composed || images_out.hudless;
 }
 
 void TemporalUpscaler::Shutdown() {

@@ -67,16 +67,29 @@ class TemporalUpscaler {
   void OnDraw(const D3D12Shader* pixel_shader);
   /** Called at each guest frame swap, before ComposeForSwap. */
   void OnSwap();
+  /** Images ComposeForSwap writes for the swap, each in a shader resource state. */
+  struct SwapImages {
+    /** The image to present instead of the front buffer (dlss = upscale), or null. */
+    ID3D12Resource* composed = nullptr;
+    D3D12_SHADER_RESOURCE_VIEW_DESC composed_srv = {};
+    u32 composed_width = 0;
+    u32 composed_height = 0;
+    /**
+     * The same image without the HUD, for frame generation, or null. Its size is the size of the
+     * image presented: composed if there is one, the front buffer otherwise.
+     */
+    ID3D12Resource* hudless = nullptr;
+    D3D12_SHADER_RESOURCE_VIEW_DESC hudless_srv = {};
+  };
   /**
    * With dlss = upscale and a DLSS image from the frame just finished, writes the image to present
-   * (DLSS output with the HUD of the front buffer) and returns it, in a shader resource state, with
-   * its view and size. Returns null otherwise, and the front buffer is presented as usual.
+   * (DLSS output with the HUD of the front buffer). With frame generation, writes also the image
+   * without the HUD, from the scene of the frame. Returns false when it wrote nothing, and the
+   * front buffer is presented as usual.
    */
-  ID3D12Resource* ComposeForSwap(ID3D12Resource* front_buffer,
-                                 const D3D12_SHADER_RESOURCE_VIEW_DESC& front_buffer_srv,
-                                 u32 front_buffer_width, u32 front_buffer_height,
-                                 D3D12_SHADER_RESOURCE_VIEW_DESC& srv_out, u32& width_out,
-                                 u32& height_out);
+  bool ComposeForSwap(ID3D12Resource* front_buffer,
+                      const D3D12_SHADER_RESOURCE_VIEW_DESC& front_buffer_srv,
+                      u32 front_buffer_width, u32 front_buffer_height, SwapImages& images_out);
   /**
    * Whether the title draws the scene DLSS works on: jitter only helps then, and elsewhere (menus,
    * loading screens) it would shake the image. A frame without the scene keeps the jitter for a
@@ -112,7 +125,7 @@ class TemporalUpscaler {
   void Run(u32 depth_fetch, u32 motion_fetch);
   // Motion vectors from the title's texture to motion_vectors_ (R16G16_FLOAT, render pixels).
   bool ConvertMotionVectors(ID3D12Resource* motion_source, u32 width, u32 height);
-  // Without DLSS: only the motion vectors, for frame generation.
+  // Without DLSS: the motion vectors only, when the scene cannot be copied.
   bool EnsureMotionVectors(u32 width, u32 height);
   void RunFrameGenerationOnly(u32 depth_fetch, u32 motion_fetch);
   // Gives the frame's depth, motion vectors and camera to AMD frame generation, if it is on.
@@ -158,6 +171,7 @@ class TemporalUpscaler {
   bool conversion_tried_ = false;
   bool conversion_ready_ = false;
   bool warned_inputs_ = false;
+  bool warned_scene_copy_ = false;
   NVSDK_NGX_Parameter* ngx_parameters_ = nullptr;
   NVSDK_NGX_Handle* dlss_feature_ = nullptr;
   bool dlss_feature_failed_ = false;
@@ -188,6 +202,11 @@ class TemporalUpscaler {
   D3D12_RESOURCE_STATES scene_state_ = D3D12_RESOURCE_STATE_COMMON;
   ID3D12Resource* composed_ = nullptr;
   D3D12_RESOURCE_STATES composed_state_ = D3D12_RESOURCE_STATE_COMMON;
+  // Frame generation: the presented image without the HUD, at the size of composed_.
+  ID3D12Resource* hudless_ = nullptr;
+  D3D12_RESOURCE_STATES hudless_state_ = D3D12_RESOURCE_STATE_COMMON;
+  /** Frame generation without DLSS: frame_index_ of the last scene copy, UINT64_MAX for none. */
+  u64 frame_generation_scene_frame_ = UINT64_MAX;
   /** frame_index_ of the last upscaled DLSS image, UINT64_MAX for none. */
   u64 upscaled_frame_ = UINT64_MAX;
   u32 upscaled_width_ = 0;

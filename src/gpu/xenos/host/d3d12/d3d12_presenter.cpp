@@ -83,6 +83,10 @@ D3D12Presenter::ConnectOrReconnectPaintingToSurfaceFromUIThread(gpu::Surface& ne
          paint_context_.swap_chain_buffers) {
       swap_chain_buffer_ref.Reset();
     }
+    for (Microsoft::WRL::ComPtr<ID3D12Resource>& hudless_texture_ref :
+         paint_context_.hudless_textures) {
+      hudless_texture_ref.Reset();
+    }
     bool swap_chain_resized = SUCCEEDED(paint_context_.swap_chain->ResizeBuffers(
         0, static_cast<UINT>(new_swap_chain_width), static_cast<UINT>(new_swap_chain_height),
         DXGI_FORMAT_UNKNOWN,
@@ -251,13 +255,49 @@ bool D3D12Presenter::DriverRefreshGuestOutput(
                  frontbuffer_width, frontbuffer_height);
     }
   }
-  D3D12GuestOutputRefreshContext context(is_8bpc_out_ref, guest_output_resource_ref.second.Get());
+  D3D12GuestOutputRefreshContext context(is_8bpc_out_ref, guest_output_resource_ref.second.Get(),
+                                         this, mailbox_index);
+  guest_output_hudless_valid_[mailbox_index] = false;
   bool refresher_succeeded = refresher(context);
+  guest_output_hudless_valid_[mailbox_index] =
+      refresher_succeeded && context.IsHudlessWritten();
   // The refresher may submit commands referencing the resource even when it returns false.
   guest_output_resource_ref.first =
       guest_output_resource_refresher_submission_tracker_.GetCurrentSubmission();
   guest_output_resource_refresher_submission_tracker_.NextSubmission();
   return refresher_succeeded;
+}
+
+ID3D12Resource* D3D12Presenter::EnsureGuestOutputHudlessResource(
+    u32 mailbox_index, ID3D12Resource* guest_output_resource) {
+  if (!guest_output_resource) {
+    return nullptr;
+  }
+  const D3D12_RESOURCE_DESC guest_output_desc = guest_output_resource->GetDesc();
+  Microsoft::WRL::ComPtr<ID3D12Resource>& hudless_ref =
+      guest_output_hudless_resources_[mailbox_index];
+  if (hudless_ref) {
+    const D3D12_RESOURCE_DESC hudless_desc = hudless_ref->GetDesc();
+    if (hudless_desc.Width == guest_output_desc.Width &&
+        hudless_desc.Height == guest_output_desc.Height) {
+      return hudless_ref.Get();
+    }
+    // The refresh of the main output of this mailbox has already awaited the last one, and a
+    // paint that reads it holds its own reference.
+    hudless_ref.Reset();
+  }
+  D3D12_RESOURCE_DESC desc = guest_output_desc;
+  desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  if (FAILED(provider_.GetDevice()->CreateCommittedResource(
+          &objects::kHeapPropertiesDefault, provider_.GetHeapFlagCreateNotZeroed(), &desc,
+          kGuestOutputInternalState, nullptr, IID_PPV_ARGS(&hudless_ref)))) {
+    REXUI_ERROR("D3D12Presenter: Failed to create the {}x{} guest output without the HUD",
+                static_cast<u64>(desc.Width), desc.Height);
+    hudless_ref.Reset();
+    return nullptr;
+  }
+  hudless_ref->SetName(L"Guest Output Without HUD");
+  return hudless_ref.Get();
 }
 
 void D3D12Presenter::PaintContext::DestroySwapChain() {
@@ -271,6 +311,12 @@ void D3D12Presenter::PaintContext::DestroySwapChain() {
   }
   for (Microsoft::WRL::ComPtr<ID3D12Resource>& swap_chain_buffer_ref : swap_chain_buffers) {
     swap_chain_buffer_ref.Reset();
+  }
+  for (Microsoft::WRL::ComPtr<ID3D12Resource>& hudless_texture_ref : hudless_textures) {
+    hudless_texture_ref.Reset();
+  }
+  for (Microsoft::WRL::ComPtr<ID3D12Resource>& hudless_ref : hudless_guest_output_paint_refs) {
+    hudless_ref.Reset();
   }
   swap_chain.Reset();
   swap_chain_allows_tearing = false;
@@ -313,14 +359,23 @@ Presenter::PaintResult D3D12Presenter::DriverPaintAndPresent(bool execute_ui_dra
   GuestOutputProperties guest_output_properties;
   GuestOutputPaintConfig guest_output_paint_config;
   Microsoft::WRL::ComPtr<ID3D12Resource> guest_output_resource;
+  Microsoft::WRL::ComPtr<ID3D12Resource> guest_output_hudless_resource;
   {
     u32 guest_output_mailbox_index;
     std::unique_lock<std::mutex> guest_output_consumer_lock(ConsumeGuestOutput(
         guest_output_mailbox_index, &guest_output_properties, &guest_output_paint_config));
     if (guest_output_mailbox_index != UINT32_MAX) {
       guest_output_resource = guest_output_resources_[guest_output_mailbox_index].second;
+      if (paint_context_.frame_generation &&
+          guest_output_hudless_valid_[guest_output_mailbox_index]) {
+        guest_output_hudless_resource =
+            guest_output_hudless_resources_[guest_output_mailbox_index];
+      }
     }
   }
+  // Frame generation: the image without the HUD, painted like the back buffer, for AMD to tell
+  // the HUD apart.
+  ID3D12Resource* hudless_texture = nullptr;
 
   if (guest_output_resource) {
     GuestOutputPaintFlow guest_output_flow = GetGuestOutputPaintFlow(
@@ -478,152 +533,164 @@ Presenter::PaintResult D3D12Presenter::DriverPaintAndPresent(bool execute_ui_dra
       D3D12_GPU_DESCRIPTOR_HANDLE view_heap_gpu_start =
           view_heap->GetGPUDescriptorHandleForHeapStart();
 
-      for (size_t i = 0; i < guest_output_flow.effect_count; ++i) {
-        bool is_final_effect = i + 1 >= guest_output_flow.effect_count;
-        GuestOutputPaintEffect effect = guest_output_flow.effects[i];
+      // The passes from the guest output to final_resource (the back buffer, or the image without
+      // the HUD), through the intermediate images.
+      auto paint_effects = [&](UINT source_view_index, ID3D12Resource* final_resource,
+                               D3D12_CPU_DESCRIPTOR_HANDLE final_rtv) {
+        for (size_t i = 0; i < guest_output_flow.effect_count; ++i) {
+          bool is_final_effect = i + 1 >= guest_output_flow.effect_count;
+          GuestOutputPaintEffect effect = guest_output_flow.effects[i];
 
-        ID3D12Resource* effect_dest_resource;
-        if (is_final_effect) {
-          effect_dest_resource = back_buffer;
-          if (!back_buffer_acquired) {
-            D3D12_RESOURCE_BARRIER barrier_present_to_rtv;
-            barrier_present_to_rtv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-            barrier_present_to_rtv.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-            barrier_present_to_rtv.Transition.pResource = back_buffer;
-            barrier_present_to_rtv.Transition.Subresource =
-                D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-            barrier_present_to_rtv.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
-            barrier_present_to_rtv.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-            command_list->ResourceBarrier(1, &barrier_present_to_rtv);
-            back_buffer_acquired = true;
+          ID3D12Resource* effect_dest_resource;
+          if (is_final_effect && final_resource != back_buffer) {
+            effect_dest_resource = final_resource;
+            command_list->OMSetRenderTargets(1, &final_rtv, TRUE, nullptr);
+            back_buffer_bound = false;
+          } else if (is_final_effect) {
+            effect_dest_resource = back_buffer;
+            if (!back_buffer_acquired) {
+              D3D12_RESOURCE_BARRIER barrier_present_to_rtv;
+              barrier_present_to_rtv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+              barrier_present_to_rtv.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+              barrier_present_to_rtv.Transition.pResource = back_buffer;
+              barrier_present_to_rtv.Transition.Subresource =
+                  D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+              barrier_present_to_rtv.Transition.StateBefore = D3D12_RESOURCE_STATE_PRESENT;
+              barrier_present_to_rtv.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+              command_list->ResourceBarrier(1, &barrier_present_to_rtv);
+              back_buffer_acquired = true;
+            }
+            if (!back_buffer_bound) {
+              command_list->OMSetRenderTargets(1, &back_buffer_rtv, TRUE, nullptr);
+              back_buffer_bound = true;
+            }
+          } else {
+            effect_dest_resource = paint_context_.guest_output_intermediate_textures[i].Get();
+            D3D12_RESOURCE_BARRIER barrier_srv_to_rtv;
+            barrier_srv_to_rtv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier_srv_to_rtv.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            barrier_srv_to_rtv.Transition.pResource = effect_dest_resource;
+            barrier_srv_to_rtv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            barrier_srv_to_rtv.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            barrier_srv_to_rtv.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            command_list->ResourceBarrier(1, &barrier_srv_to_rtv);
+            command_list->DiscardResource(effect_dest_resource, nullptr);
+            D3D12_CPU_DESCRIPTOR_HANDLE intermediate_rtv = provider_.OffsetRTVDescriptor(
+                rtv_heap_start,
+                PaintContext::kRTVIndexGuestOutputIntermediate0 + static_cast<u32>(i));
+            command_list->OMSetRenderTargets(1, &intermediate_rtv, TRUE, nullptr);
+            back_buffer_bound = false;
           }
-          if (!back_buffer_bound) {
-            command_list->OMSetRenderTargets(1, &back_buffer_rtv, TRUE, nullptr);
-            back_buffer_bound = true;
-          }
-        } else {
-          effect_dest_resource = paint_context_.guest_output_intermediate_textures[i].Get();
-          D3D12_RESOURCE_BARRIER barrier_srv_to_rtv;
-          barrier_srv_to_rtv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-          barrier_srv_to_rtv.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-          barrier_srv_to_rtv.Transition.pResource = effect_dest_resource;
-          barrier_srv_to_rtv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-          barrier_srv_to_rtv.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-          barrier_srv_to_rtv.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
-          command_list->ResourceBarrier(1, &barrier_srv_to_rtv);
-          command_list->DiscardResource(effect_dest_resource, nullptr);
-          D3D12_CPU_DESCRIPTOR_HANDLE intermediate_rtv = provider_.OffsetRTVDescriptor(
-              rtv_heap_start,
-              PaintContext::kRTVIndexGuestOutputIntermediate0 + static_cast<u32>(i));
-          command_list->OMSetRenderTargets(1, &intermediate_rtv, TRUE, nullptr);
-          back_buffer_bound = false;
-        }
 
-        D3D12_RESOURCE_DESC effect_dest_desc = effect_dest_resource->GetDesc();
-        D3D12_VIEWPORT viewport;
-        viewport.TopLeftX = 0.0f;
-        viewport.TopLeftY = 0.0f;
-        viewport.Width = static_cast<f32>(effect_dest_desc.Width);
-        viewport.Height = static_cast<f32>(effect_dest_desc.Height);
-        viewport.MinDepth = 0.0f;
-        viewport.MaxDepth = 1.0f;
-        command_list->RSSetViewports(1, &viewport);
-        D3D12_RECT scissor;
-        scissor.left = 0;
-        scissor.top = 0;
-        scissor.right = static_cast<LONG>(effect_dest_desc.Width);
-        scissor.bottom = static_cast<LONG>(effect_dest_desc.Height);
-        command_list->RSSetScissorRects(1, &scissor);
+          D3D12_RESOURCE_DESC effect_dest_desc = effect_dest_resource->GetDesc();
+          D3D12_VIEWPORT viewport;
+          viewport.TopLeftX = 0.0f;
+          viewport.TopLeftY = 0.0f;
+          viewport.Width = static_cast<f32>(effect_dest_desc.Width);
+          viewport.Height = static_cast<f32>(effect_dest_desc.Height);
+          viewport.MinDepth = 0.0f;
+          viewport.MaxDepth = 1.0f;
+          command_list->RSSetViewports(1, &viewport);
+          D3D12_RECT scissor;
+          scissor.left = 0;
+          scissor.top = 0;
+          scissor.right = static_cast<LONG>(effect_dest_desc.Width);
+          scissor.bottom = static_cast<LONG>(effect_dest_desc.Height);
+          command_list->RSSetScissorRects(1, &scissor);
 
-        command_list->SetPipelineState(
-            is_final_effect
-                ? guest_output_paint_pipelines_[static_cast<size_t>(effect)].Get()
-                : guest_output_paint_intermediate_pipelines_[static_cast<size_t>(effect)].Get());
-        GuestOutputPaintRootSignatureIndex guest_output_paint_root_signature_index =
-            GetGuestOutputPaintRootSignatureIndex(effect);
-        command_list->SetGraphicsRootSignature(
-            guest_output_paint_root_signatures_[static_cast<size_t>(
-                                                    guest_output_paint_root_signature_index)]
-                .Get());
+          command_list->SetPipelineState(
+              is_final_effect
+                  ? guest_output_paint_pipelines_[static_cast<size_t>(effect)].Get()
+                  : guest_output_paint_intermediate_pipelines_[static_cast<size_t>(effect)].Get());
+          GuestOutputPaintRootSignatureIndex guest_output_paint_root_signature_index =
+              GetGuestOutputPaintRootSignatureIndex(effect);
+          command_list->SetGraphicsRootSignature(
+              guest_output_paint_root_signatures_[static_cast<size_t>(
+                                                      guest_output_paint_root_signature_index)]
+                  .Get());
 
-        UINT effect_src_view_index =
-            i ? static_cast<UINT>(PaintContext::kViewIndexGuestOutputIntermediate0SRV + (i - 1))
-              : static_cast<UINT>(PaintContext::kViewIndexGuestOutput0SRV +
-                                  guest_output_resource_paint_ref_index);
-        command_list->SetGraphicsRootDescriptorTable(
-            static_cast<UINT>(GuestOutputPaintRootParameter::kSource),
-            provider_.OffsetViewDescriptor(view_heap_gpu_start, effect_src_view_index));
+          UINT effect_src_view_index =
+              i ? static_cast<UINT>(PaintContext::kViewIndexGuestOutputIntermediate0SRV + (i - 1))
+                : source_view_index;
+          command_list->SetGraphicsRootDescriptorTable(
+              static_cast<UINT>(GuestOutputPaintRootParameter::kSource),
+              provider_.OffsetViewDescriptor(view_heap_gpu_start, effect_src_view_index));
 
-        i32 effect_rect_x, effect_rect_y;
-        guest_output_flow.GetEffectOutputOffset(i, effect_rect_x, effect_rect_y);
-        GuestOutputPaintRectangleConstants effect_rect_constants;
-        f32 effect_x_to_ndc = 2.0f / viewport.Width;
-        f32 effect_y_to_ndc = 2.0f / viewport.Height;
-        effect_rect_constants.x = -1.0f + static_cast<f32>(effect_rect_x) * effect_x_to_ndc;
-        effect_rect_constants.y = 1.0f - static_cast<f32>(effect_rect_y) * effect_y_to_ndc;
-        effect_rect_constants.width =
-            static_cast<f32>(guest_output_flow.effect_output_sizes[i].first) * effect_x_to_ndc;
-        effect_rect_constants.height =
-            -static_cast<f32>(guest_output_flow.effect_output_sizes[i].second) * effect_y_to_ndc;
-        command_list->SetGraphicsRoot32BitConstants(
-            static_cast<UINT>(GuestOutputPaintRootParameter::kRectangle),
-            sizeof(effect_rect_constants) / sizeof(u32), &effect_rect_constants, 0);
-
-        UINT effect_constants_size = 0;
-        union {
-          BilinearConstants bilinear;
-          CasSharpenConstants cas_sharpen;
-          CasResampleConstants cas_resample;
-          FsrEasuConstants fsr_easu;
-          FsrRcasConstants fsr_rcas;
-        } effect_constants;
-        switch (guest_output_paint_root_signature_index) {
-          case kGuestOutputPaintRootSignatureIndexBilinear:
-            effect_constants_size = sizeof(effect_constants.bilinear);
-            effect_constants.bilinear.Initialize(guest_output_flow, i);
-            break;
-          case kGuestOutputPaintRootSignatureIndexCasSharpen:
-            effect_constants_size = sizeof(effect_constants.cas_sharpen);
-            effect_constants.cas_sharpen.Initialize(guest_output_flow, i,
-                                                    guest_output_paint_config);
-            break;
-          case kGuestOutputPaintRootSignatureIndexCasResample:
-            effect_constants_size = sizeof(effect_constants.cas_resample);
-            effect_constants.cas_resample.Initialize(guest_output_flow, i,
-                                                     guest_output_paint_config);
-            break;
-          case kGuestOutputPaintRootSignatureIndexFsrEasu:
-            effect_constants_size = sizeof(effect_constants.fsr_easu);
-            effect_constants.fsr_easu.Initialize(guest_output_flow, i);
-            break;
-          case kGuestOutputPaintRootSignatureIndexFsrRcas:
-            effect_constants_size = sizeof(effect_constants.fsr_rcas);
-            effect_constants.fsr_rcas.Initialize(guest_output_flow, i, guest_output_paint_config);
-            break;
-          default:
-            break;
-        }
-        if (effect_constants_size) {
+          i32 effect_rect_x, effect_rect_y;
+          guest_output_flow.GetEffectOutputOffset(i, effect_rect_x, effect_rect_y);
+          GuestOutputPaintRectangleConstants effect_rect_constants;
+          f32 effect_x_to_ndc = 2.0f / viewport.Width;
+          f32 effect_y_to_ndc = 2.0f / viewport.Height;
+          effect_rect_constants.x = -1.0f + static_cast<f32>(effect_rect_x) * effect_x_to_ndc;
+          effect_rect_constants.y = 1.0f - static_cast<f32>(effect_rect_y) * effect_y_to_ndc;
+          effect_rect_constants.width =
+              static_cast<f32>(guest_output_flow.effect_output_sizes[i].first) * effect_x_to_ndc;
+          effect_rect_constants.height =
+              -static_cast<f32>(guest_output_flow.effect_output_sizes[i].second) * effect_y_to_ndc;
           command_list->SetGraphicsRoot32BitConstants(
-              static_cast<UINT>(GuestOutputPaintRootParameter::kEffectConstants),
-              effect_constants_size / sizeof(u32), &effect_constants, 0);
+              static_cast<UINT>(GuestOutputPaintRootParameter::kRectangle),
+              sizeof(effect_rect_constants) / sizeof(u32), &effect_rect_constants, 0);
+
+          UINT effect_constants_size = 0;
+          union {
+            BilinearConstants bilinear;
+            CasSharpenConstants cas_sharpen;
+            CasResampleConstants cas_resample;
+            FsrEasuConstants fsr_easu;
+            FsrRcasConstants fsr_rcas;
+          } effect_constants;
+          switch (guest_output_paint_root_signature_index) {
+            case kGuestOutputPaintRootSignatureIndexBilinear:
+              effect_constants_size = sizeof(effect_constants.bilinear);
+              effect_constants.bilinear.Initialize(guest_output_flow, i);
+              break;
+            case kGuestOutputPaintRootSignatureIndexCasSharpen:
+              effect_constants_size = sizeof(effect_constants.cas_sharpen);
+              effect_constants.cas_sharpen.Initialize(guest_output_flow, i,
+                                                      guest_output_paint_config);
+              break;
+            case kGuestOutputPaintRootSignatureIndexCasResample:
+              effect_constants_size = sizeof(effect_constants.cas_resample);
+              effect_constants.cas_resample.Initialize(guest_output_flow, i,
+                                                       guest_output_paint_config);
+              break;
+            case kGuestOutputPaintRootSignatureIndexFsrEasu:
+              effect_constants_size = sizeof(effect_constants.fsr_easu);
+              effect_constants.fsr_easu.Initialize(guest_output_flow, i);
+              break;
+            case kGuestOutputPaintRootSignatureIndexFsrRcas:
+              effect_constants_size = sizeof(effect_constants.fsr_rcas);
+              effect_constants.fsr_rcas.Initialize(guest_output_flow, i, guest_output_paint_config);
+              break;
+            default:
+              break;
+          }
+          if (effect_constants_size) {
+            command_list->SetGraphicsRoot32BitConstants(
+                static_cast<UINT>(GuestOutputPaintRootParameter::kEffectConstants),
+                effect_constants_size / sizeof(u32), &effect_constants, 0);
+          }
+
+          command_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+          command_list->DrawInstanced(4, 1, 0, 0);
+
+          if (!is_final_effect) {
+            // The image is the source of the next pass.
+            D3D12_RESOURCE_BARRIER barrier_rtv_to_srv;
+            barrier_rtv_to_srv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            barrier_rtv_to_srv.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+            barrier_rtv_to_srv.Transition.pResource = effect_dest_resource;
+            barrier_rtv_to_srv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+            barrier_rtv_to_srv.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+            barrier_rtv_to_srv.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+            command_list->ResourceBarrier(1, &barrier_rtv_to_srv);
+          }
         }
 
-        command_list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
-        command_list->DrawInstanced(4, 1, 0, 0);
-
-        if (!is_final_effect) {
-          // The image is the source of the next pass.
-          D3D12_RESOURCE_BARRIER barrier_rtv_to_srv;
-          barrier_rtv_to_srv.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
-          barrier_rtv_to_srv.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
-          barrier_rtv_to_srv.Transition.pResource = effect_dest_resource;
-          barrier_rtv_to_srv.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
-          barrier_rtv_to_srv.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
-          barrier_rtv_to_srv.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
-          command_list->ResourceBarrier(1, &barrier_rtv_to_srv);
-        }
-      }
+      };
+      paint_effects(static_cast<UINT>(PaintContext::kViewIndexGuestOutput0SRV +
+                                      guest_output_resource_paint_ref_index),
+                    back_buffer, back_buffer_rtv);
 
       generation_rect_x = guest_output_flow.output_x;
       generation_rect_y = guest_output_flow.output_y;
@@ -653,6 +720,97 @@ Presenter::PaintResult D3D12Presenter::DriverPaintAndPresent(bool execute_ui_dra
             letterbox_clear_d3d12_rectangles);
       }
       back_buffer_clear_needed = false;
+
+      if (guest_output_hudless_resource) {
+        const u32 hudless_index = back_buffer_index;
+        Microsoft::WRL::ComPtr<ID3D12Resource>& hudless_texture_ref =
+            paint_context_.hudless_textures[hudless_index];
+        if (hudless_texture_ref) {
+          const D3D12_RESOURCE_DESC hudless_desc = hudless_texture_ref->GetDesc();
+          if (hudless_desc.Width != paint_context_.swap_chain_width ||
+              hudless_desc.Height != paint_context_.swap_chain_height) {
+            paint_context_.AwaitSwapChainUsageCompletion();
+            hudless_texture_ref.Reset();
+          }
+        }
+        D3D12_CPU_DESCRIPTOR_HANDLE hudless_rtv = provider_.OffsetRTVDescriptor(
+            rtv_heap_start, PaintContext::kRTVIndexHudless0 + hudless_index);
+        if (!hudless_texture_ref) {
+          D3D12_RESOURCE_DESC hudless_desc = {};
+          hudless_desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+          hudless_desc.Width = paint_context_.swap_chain_width;
+          hudless_desc.Height = paint_context_.swap_chain_height;
+          hudless_desc.DepthOrArraySize = 1;
+          hudless_desc.MipLevels = 1;
+          hudless_desc.Format = kSwapChainFormat;
+          hudless_desc.SampleDesc.Count = 1;
+          hudless_desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+          hudless_desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+          if (SUCCEEDED(device->CreateCommittedResource(
+                  &objects::kHeapPropertiesDefault, provider_.GetHeapFlagCreateNotZeroed(),
+                  &hudless_desc, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, nullptr,
+                  IID_PPV_ARGS(&hudless_texture_ref)))) {
+            hudless_texture_ref->SetName(L"Frame Generation HUD-less Back Buffer");
+            D3D12_RENDER_TARGET_VIEW_DESC hudless_rtv_desc = {};
+            hudless_rtv_desc.Format = kSwapChainFormat;
+            hudless_rtv_desc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
+            device->CreateRenderTargetView(hudless_texture_ref.Get(), &hudless_rtv_desc,
+                                           hudless_rtv);
+          } else {
+            REXUI_ERROR("D3D12Presenter: Failed to create the {}x{} image without the HUD",
+                        paint_context_.swap_chain_width, paint_context_.swap_chain_height);
+            hudless_texture_ref.Reset();
+          }
+        }
+        if (hudless_texture_ref) {
+          // This slot was last read by the paint that used the same command allocator, which has
+          // completed.
+          const u32 hudless_view_slot =
+              static_cast<u32>(current_paint_submission % command_allocator_count);
+          paint_context_.hudless_guest_output_paint_refs[hudless_view_slot] =
+              guest_output_hudless_resource;
+          D3D12_SHADER_RESOURCE_VIEW_DESC hudless_srv_desc = {};
+          hudless_srv_desc.Format = kGuestOutputFormat;
+          hudless_srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+          hudless_srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+          hudless_srv_desc.Texture2D.MipLevels = 1;
+          const UINT hudless_view_index =
+              static_cast<UINT>(PaintContext::kViewIndexHudlessGuestOutput0SRV + hudless_view_slot);
+          device->CreateShaderResourceView(
+              guest_output_hudless_resource.Get(), &hudless_srv_desc,
+              provider_.OffsetViewDescriptor(view_heap_cpu_start, hudless_view_index));
+          hudless_texture = hudless_texture_ref.Get();
+          D3D12_RESOURCE_BARRIER hudless_barrier;
+          hudless_barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+          hudless_barrier.Flags = D3D12_RESOURCE_BARRIER_FLAG_NONE;
+          hudless_barrier.Transition.pResource = hudless_texture;
+          hudless_barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+          hudless_barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+          hudless_barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+          command_list->ResourceBarrier(1, &hudless_barrier);
+          paint_effects(hudless_view_index, hudless_texture, hudless_rtv);
+          if (guest_output_flow.letterbox_clear_rectangle_count) {
+            D3D12_RECT hudless_clear_rectangles[GuestOutputPaintFlow::kMaxClearRectangles];
+            for (size_t i = 0; i < guest_output_flow.letterbox_clear_rectangle_count; ++i) {
+              const GuestOutputPaintFlow::ClearRectangle& rectangle =
+                  guest_output_flow.letterbox_clear_rectangles[i];
+              hudless_clear_rectangles[i].left = static_cast<LONG>(rectangle.x);
+              hudless_clear_rectangles[i].top = static_cast<LONG>(rectangle.y);
+              hudless_clear_rectangles[i].right =
+                  static_cast<LONG>(rectangle.x) + static_cast<LONG>(rectangle.width);
+              hudless_clear_rectangles[i].bottom =
+                  static_cast<LONG>(rectangle.y) + static_cast<LONG>(rectangle.height);
+            }
+            command_list->ClearRenderTargetView(
+                hudless_rtv, kBackBufferClearColor,
+                static_cast<UINT>(guest_output_flow.letterbox_clear_rectangle_count),
+                hudless_clear_rectangles);
+          }
+          hudless_barrier.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+          hudless_barrier.Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+          command_list->ResourceBarrier(1, &hudless_barrier);
+        }
+      }
     }
   }
 
@@ -726,8 +884,8 @@ Presenter::PaintResult D3D12Presenter::DriverPaintAndPresent(bool execute_ui_dra
       paint_context_.frame_generation
           ? paint_context_.frame_generation->ConfigureAndPresent(
                 paint_context_.swap_chain.Get(), generation_rect_x, generation_rect_y,
-                generation_rect_width, generation_rect_height, present_sync.sync_interval,
-                present_flags)
+                generation_rect_width, generation_rect_height, hudless_texture,
+                present_sync.sync_interval, present_flags)
           : paint_context_.swap_chain->Present(present_sync.sync_interval, present_flags);
   // Present may enqueue work internally even when it fails.
   paint_context_.present_submission_tracker.NextSubmission();

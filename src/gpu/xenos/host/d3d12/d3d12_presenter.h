@@ -66,8 +66,12 @@ class D3D12Presenter final : public Presenter {
   /** Refresh context whose callback must use the main direct queue of the provider. */
   class D3D12GuestOutputRefreshContext final : public GuestOutputRefreshContext {
    public:
-    D3D12GuestOutputRefreshContext(bool& is_8bpc_out_ref, ID3D12Resource* resource)
-        : GuestOutputRefreshContext(is_8bpc_out_ref), resource_(resource) {}
+    D3D12GuestOutputRefreshContext(bool& is_8bpc_out_ref, ID3D12Resource* resource,
+                                   D3D12Presenter* presenter = nullptr, u32 mailbox_index = 0)
+        : GuestOutputRefreshContext(is_8bpc_out_ref),
+          resource_(resource),
+          presenter_(presenter),
+          mailbox_index_(mailbox_index) {}
 
     /**
      * Returns the UAV capable output resource in kGuestOutputFormat.
@@ -77,8 +81,23 @@ class D3D12Presenter final : public Presenter {
      */
     ID3D12Resource* GetResourceUAVCapable() const { return resource_.Get(); }
 
+    /**
+     * Frame generation: a second output of the same size and format, for the image without the
+     * HUD, created on the first call (null if that fails). Same states as the main output. Call
+     * SetHudlessWritten once it is written, else the presenter does not use it.
+     */
+    ID3D12Resource* GetHudlessResourceUAVCapable() {
+      return presenter_ ? presenter_->EnsureGuestOutputHudlessResource(mailbox_index_, resource_.Get())
+                        : nullptr;
+    }
+    void SetHudlessWritten() { hudless_written_ = true; }
+    bool IsHudlessWritten() const { return hudless_written_; }
+
    private:
     Microsoft::WRL::ComPtr<ID3D12Resource> resource_;
+    D3D12Presenter* presenter_;
+    u32 mailbox_index_;
+    bool hudless_written_ = false;
   };
 
   static std::unique_ptr<D3D12Presenter> Create(HostGPULossCallback host_gpu_loss_callback,
@@ -184,15 +203,19 @@ class D3D12Presenter final : public Presenter {
     enum RTVIndex : u8 {
       kRTVIndexSwapChainBuffer0,
       kRTVIndexGuestOutputIntermediate0 = kRTVIndexSwapChainBuffer0 + kSwapChainBufferCount,
+      kRTVIndexHudless0 = kRTVIndexGuestOutputIntermediate0 + kMaxGuestOutputPaintEffects - 1,
 
-      kRTVCount = kRTVIndexGuestOutputIntermediate0 + kMaxGuestOutputPaintEffects - 1,
+      kRTVCount = kRTVIndexHudless0 + kSwapChainBufferCount,
     };
 
     enum ViewIndex : u8 {
       kViewIndexGuestOutput0SRV,
       kViewIndexGuestOutputIntermediate0SRV = kViewIndexGuestOutput0SRV + kGuestOutputMailboxSize,
+      // One per paint in flight (command allocator), rewritten at each paint.
+      kViewIndexHudlessGuestOutput0SRV =
+          kViewIndexGuestOutputIntermediate0SRV + kMaxGuestOutputPaintEffects - 1,
 
-      kViewCount = kViewIndexGuestOutputIntermediate0SRV + kMaxGuestOutputPaintEffects - 1,
+      kViewCount = kViewIndexHudlessGuestOutput0SRV + kSwapChainBufferCount,
     };
 
     void AwaitSwapChainUsageCompletion() {
@@ -239,9 +262,22 @@ class D3D12Presenter final : public Presenter {
     std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kSwapChainBufferCount> swap_chain_buffers;
     /** Set when the swap chain is AMD's frame generation one. */
     FfxFrameGeneration* frame_generation = nullptr;
+
+    /**
+     * Frame generation: the painted image without the HUD, one per back buffer, in
+     * D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE outside the paint. Released with the swap
+     * chain buffers.
+     */
+    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kSwapChainBufferCount> hudless_textures;
+    /** The guest outputs without the HUD read by the paints in flight, by command allocator. */
+    std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kSwapChainBufferCount>
+        hudless_guest_output_paint_refs;
   };
 
   bool InitializeSurfaceIndependent();
+  /** For D3D12GuestOutputRefreshContext::GetHudlessResourceUAVCapable. */
+  ID3D12Resource* EnsureGuestOutputHudlessResource(u32 mailbox_index,
+                                                   ID3D12Resource* guest_output_resource);
 
   const D3D12Provider& provider_;
 
@@ -266,6 +302,13 @@ class D3D12Presenter final : public Presenter {
    */
   std::array<std::pair<UINT64, Microsoft::WRL::ComPtr<ID3D12Resource>>, kGuestOutputMailboxSize>
       guest_output_resources_;
+  /**
+   * Frame generation: the guest output without the HUD, by mailbox index, same size as the guest
+   * output, and whether the last refresh of the mailbox wrote it.
+   */
+  std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, kGuestOutputMailboxSize>
+      guest_output_hudless_resources_;
+  std::array<bool, kGuestOutputMailboxSize> guest_output_hudless_valid_{};
   D3D12SubmissionTracker guest_output_resource_refresher_submission_tracker_;
 
   /** Submission tracker whose indices go to UI drawers, accessed from the UI thread only. */

@@ -74,6 +74,10 @@ class D3D12Settings : public SettingOwner {
               "Written by the driver, for menus: available, not_installed (the AMD DLLs are not "
               "next to the executable) or failed",
               kNoSave);
+  REX_SETTING(i32, frame_generation_generated_percent, 0,
+              "Written by the driver, for frame counters: share of the presents of the last "
+              "second followed by a generated frame (0 to 100)",
+              kNoSave);
   REX_SETTING(bool, frame_generation_debug, false,
               "Draw AMD's frame generation debug lines (tearing and pacing) on the image", kNoSave);
   REX_SETTING(std::string, frame_generation_camera_vertex_shader, "",

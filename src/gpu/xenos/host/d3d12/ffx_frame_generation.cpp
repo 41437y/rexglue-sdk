@@ -318,7 +318,8 @@ void FfxFrameGeneration::Prepare(ID3D12GraphicsCommandList* command_list,
 
 HRESULT FfxFrameGeneration::ConfigureAndPresent(IDXGISwapChain* swap_chain, i32 rect_x,
                                                 i32 rect_y, u32 rect_width, u32 rect_height,
-                                                UINT sync_interval, UINT present_flags) {
+                                                ID3D12Resource* hudless, UINT sync_interval,
+                                                UINT present_flags) {
   std::lock_guard lock(mutex_);
   const bool generate = context_ && prepared_pending_ &&
                         provider_.GetSettings().frame_generation.Get() == "fsr";
@@ -335,7 +336,9 @@ HRESULT FfxFrameGeneration::ConfigureAndPresent(IDXGISwapChain* swap_chain, i32 
     config.frameGenerationCallbackUserContext = &dispatch_call_;
     config.frameGenerationEnabled = generate;
     config.allowAsyncWorkloads = false;
-    config.HUDLessColor = FfxApiResource{};
+    config.HUDLessColor = generate && hudless
+                              ? Resource(hudless, FFX_API_RESOURCE_STATE_COMPUTE_READ)
+                              : FfxApiResource{};
     config.flags = provider_.GetSettings().frame_generation_debug.Get()
                        ? (FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_TEAR_LINES |
                           FFX_FRAMEGENERATION_FLAG_DRAW_DEBUG_PACING_LINES)
@@ -352,13 +355,31 @@ HRESULT FfxFrameGeneration::ConfigureAndPresent(IDXGISwapChain* swap_chain, i32 
   prepared_pending_ = false;
   const HRESULT present_result = swap_chain->Present(sync_interval, present_flags);
   ++presents_;
+  // For frame counters: presents followed by a generated frame, over the last 60 presents.
+  window_generated_ += generate ? 1 : 0;
+  if (++window_presents_ >= 60) {
+    const i32 percent = static_cast<i32>(window_generated_ * 100 / window_presents_);
+    window_presents_ = 0;
+    window_generated_ = 0;
+    if (percent != published_percent_) {
+      published_percent_ = percent;
+      // The driver owns the settings, they are const here.
+      (void)const_cast<D3D12Settings&>(provider_.GetSettings())
+          .frame_generation_generated_percent.Set(SettingLayer::kRuntime, percent);
+    }
+  }
   if (generate) {
     ++generated_presents_;
+    if (hudless) {
+      ++hudless_presents_;
+    }
   }
   if (presents_ % 600 == 0) {
-    REXGPU_INFO("FSR frame generation: {} of the last 600 presents with a generated frame",
-                generated_presents_);
+    REXGPU_INFO("FSR frame generation: {} of the last 600 presents with a generated frame, {} of "
+                "them with the image without the HUD",
+                generated_presents_, hudless_presents_);
     generated_presents_ = 0;
+    hudless_presents_ = 0;
   }
   return present_result;
 }

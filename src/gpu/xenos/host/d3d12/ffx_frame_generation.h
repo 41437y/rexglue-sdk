@@ -62,10 +62,14 @@ class FfxFrameGeneration {
   void SetSwapChainSize(u32 width, u32 height, DXGI_FORMAT format);
   /**
    * Presents on the AMD swap chain, generating a frame before it if the frame was prepared. The
-   * rectangle is where the guest image is in the back buffer (without the letterbox).
+   * rectangle is where the guest image is in the back buffer (without the letterbox). hudless, if
+   * not null, is the back buffer without the HUD (same size and format, in
+   * D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, kept until the present has completed): AMD
+   * then keeps what differs, the HUD, out of the generated frame.
    */
   HRESULT ConfigureAndPresent(IDXGISwapChain* swap_chain, i32 rect_x, i32 rect_y, u32 rect_width,
-                              u32 rect_height, UINT sync_interval, UINT present_flags);
+                              u32 rect_height, ID3D12Resource* hudless, UINT sync_interval,
+                              UINT present_flags);
   bool IsSwapChainActive() const { return swap_chain_context_ != nullptr; }
 
   // --- Command processor (GPU emulation thread) -----------------------------------------------
@@ -123,6 +127,10 @@ class FfxFrameGeneration {
   std::pair<void*, void*> dispatch_call_{};
   u64 presents_ = 0;
   u64 generated_presents_ = 0;
+  u64 hudless_presents_ = 0;
+  u32 window_presents_ = 0;
+  u32 window_generated_ = 0;
+  i32 published_percent_ = 0;
 };
 
 }  // namespace rex::gpu::d3d12

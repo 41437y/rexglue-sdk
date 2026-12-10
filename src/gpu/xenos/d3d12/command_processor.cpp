@@ -2190,18 +2190,25 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
     }
   }
 
+  // Frame generation: the same image without the HUD, which AMD's frame generation uses to tell
+  // the HUD apart and keep it out of the generated frames.
+  ID3D12Resource* hudless_resource = nullptr;
+  D3D12_SHADER_RESOURCE_VIEW_DESC hudless_srv_desc = {};
   if (temporal_upscaler_) {
     // dlss = upscale: present the DLSS image, at the size of the game image on screen, with the
     // HUD of the front buffer.
-    D3D12_SHADER_RESOURCE_VIEW_DESC composed_srv_desc;
-    u32 composed_width, composed_height;
-    if (ID3D12Resource* composed = temporal_upscaler_->ComposeForSwap(
-            swap_texture_resource, swap_texture_srv_desc, guest_output_width,
-            guest_output_height, composed_srv_desc, composed_width, composed_height)) {
-      swap_texture_resource = composed;
-      swap_texture_srv_desc = composed_srv_desc;
-      guest_output_width = composed_width;
-      guest_output_height = composed_height;
+    TemporalUpscaler::SwapImages swap_images;
+    if (temporal_upscaler_->ComposeForSwap(swap_texture_resource, swap_texture_srv_desc,
+                                           guest_output_width, guest_output_height,
+                                           swap_images)) {
+      if (swap_images.composed) {
+        swap_texture_resource = swap_images.composed;
+        swap_texture_srv_desc = swap_images.composed_srv;
+        guest_output_width = swap_images.composed_width;
+        guest_output_height = swap_images.composed_height;
+      }
+      hudless_resource = swap_images.hudless;
+      hudless_srv_desc = swap_images.hudless_srv;
     }
   }
 
@@ -2213,7 +2220,8 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
   presenter->RefreshGuestOutput(
       guest_output_width, guest_output_height, display_width, display_height,
       [this, &swap_texture_srv_desc, frontbuffer_format, swap_texture_resource, guest_output_width,
-       guest_output_height](gpu::Presenter::GuestOutputRefreshContext& context) -> bool {
+       guest_output_height, hudless_resource,
+       &hudless_srv_desc](gpu::Presenter::GuestOutputRefreshContext& context) -> bool {
         const gpu::d3d12::D3D12Provider& provider = GetD3D12Provider();
         ID3D12Device* device = provider.GetDevice();
 
@@ -2303,10 +2311,17 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
                               : gamma_ramp_256_entry_table_up_to_date_) = true;
         }
 
-        gpu::d3d12::objects::DescriptorCPUGPUHandlePair apply_gamma_descriptors[3];
+        auto& d3d12_context =
+            static_cast<gpu::d3d12::D3D12Presenter::D3D12GuestOutputRefreshContext&>(context);
+        // The guest output without the HUD, for frame generation, written by a second dispatch.
+        ID3D12Resource* hudless_dest =
+            hudless_resource ? d3d12_context.GetHudlessResourceUAVCapable() : nullptr;
+        const u32 apply_gamma_main_descriptor_count = bindless_resources_used_ ? 2 : 3;
+        gpu::d3d12::objects::DescriptorCPUGPUHandlePair apply_gamma_descriptors[5];
         gpu::d3d12::objects::DescriptorCPUGPUHandlePair apply_gamma_descriptor_gamma_ramp;
-        if (!RequestOneUseSingleViewDescriptors(bindless_resources_used_ ? 2 : 3,
-                                                apply_gamma_descriptors)) {
+        if (!RequestOneUseSingleViewDescriptors(
+                apply_gamma_main_descriptor_count + (hudless_dest ? 2 : 0),
+                apply_gamma_descriptors)) {
           return false;
         }
         // Must not call anything that can change the descriptor heap from now on.
@@ -2381,6 +2396,37 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
         u32 group_count_x = (guest_output_width + 15) / 16;
         u32 group_count_y = (guest_output_height + 7) / 8;
         deferred_command_list_.D3DDispatch(group_count_x, group_count_y, 1);
+
+        if (hudless_dest) {
+          // Same gamma, without FXAA (the HUD-less image only guides frame generation).
+          const gpu::d3d12::objects::DescriptorCPUGPUHandlePair& hudless_dest_descriptor =
+              apply_gamma_descriptors[apply_gamma_main_descriptor_count];
+          const gpu::d3d12::objects::DescriptorCPUGPUHandlePair& hudless_source_descriptor =
+              apply_gamma_descriptors[apply_gamma_main_descriptor_count + 1];
+          D3D12_UNORDERED_ACCESS_VIEW_DESC hudless_dest_uav_desc = {};
+          hudless_dest_uav_desc.Format = gpu::d3d12::D3D12Presenter::kGuestOutputFormat;
+          hudless_dest_uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+          device->CreateUnorderedAccessView(hudless_dest, nullptr, &hudless_dest_uav_desc,
+                                            hudless_dest_descriptor.first);
+          device->CreateShaderResourceView(hudless_resource, &hudless_srv_desc,
+                                           hudless_source_descriptor.first);
+          PushTransitionBarrier(hudless_dest,
+                                gpu::d3d12::D3D12Presenter::kGuestOutputInternalState,
+                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+          deferred_command_list_.D3DSetComputeRootDescriptorTable(
+              static_cast<UINT>(ApplyGammaRootParameter::kDestination),
+              hudless_dest_descriptor.second);
+          deferred_command_list_.D3DSetComputeRootDescriptorTable(
+              static_cast<UINT>(ApplyGammaRootParameter::kSource),
+              hudless_source_descriptor.second);
+          SetExternalPipeline(use_pwl_gamma_ramp ? apply_gamma_pwl_pipeline_.Get()
+                                                 : apply_gamma_table_pipeline_.Get());
+          SubmitBarriers();
+          deferred_command_list_.D3DDispatch(group_count_x, group_count_y, 1);
+          PushTransitionBarrier(hudless_dest, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                gpu::d3d12::D3D12Presenter::kGuestOutputInternalState);
+          d3d12_context.SetHudlessWritten();
+        }
 
         if (use_fxaa) {
           gpu::d3d12::objects::DescriptorCPUGPUHandlePair fxaa_descriptors[2];
