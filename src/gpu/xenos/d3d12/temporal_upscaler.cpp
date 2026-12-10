@@ -47,7 +47,7 @@ cbuffer constants : register(b0) {
   uint swap_xy;
   uint width;
   uint height;
-  uint padding0;
+  uint reject_extremes;
   uint padding1;
 };
 [numthreads(8, 8, 1)]
@@ -57,6 +57,12 @@ void main(uint3 id : SV_DispatchThreadID) {
   }
   float4 texel = source.Load(int3(id.xy, 0));
   float2 motion = swap_xy ? texel.yx : texel.xy;
+  // A channel at 0 or 1 is the clear value of the texture (or motion past what it can store),
+  // where the title wrote no motion: taken as still, not as the largest motion.
+  if (reject_extremes != 0 &&
+      (any(motion < 0.5 / 255.0) || any(motion > 254.5 / 255.0))) {
+    motion = bias;
+  }
   dest[id.xy] = (motion - bias) * scale;
 }
 )";
@@ -166,7 +172,8 @@ struct [[maybe_unused]] ConversionConstants {
   u32 swap_xy;
   u32 width;
   u32 height;
-  u32 padding[2];
+  u32 reject_extremes;
+  u32 padding;
 };
 static_assert(sizeof(ConversionConstants) == 8 * sizeof(u32));
 
@@ -975,6 +982,7 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
   constants.swap_xy = settings.dlss_motion_swap_xy.Get() ? 1 : 0;
   constants.width = width;
   constants.height = height;
+  constants.reject_extremes = settings.dlss_motion_reject_extremes.Get() ? 1 : 0;
 
   command_processor_.PushTransitionBarrier(motion_vectors_, motion_vectors_state_,
                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);

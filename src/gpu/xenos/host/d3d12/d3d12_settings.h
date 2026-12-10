@@ -87,6 +87,9 @@ class D3D12Settings : public SettingOwner {
   REX_SETTING(bool, dlss_motion_swap_xy, false,
               "The motion vector texture holds the vertical motion in its first channel");
   REX_SETTING(f64, dlss_motion_bias, 0.0, "Value of a still pixel in the motion vector texture");
+  REX_SETTING(bool, dlss_motion_reject_extremes, true,
+              "Take a motion vector texel with a channel at 0 or 1 (the clear value, where the "
+              "title wrote no motion) as still rather than as the largest motion");
   REX_SETTING(f64, dlss_motion_scale_x, 1.0,
               "Horizontal pixels of motion toward the previous frame per unit of the texture above "
               "dlss_motion_bias, at the unscaled resolution");
