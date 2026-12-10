@@ -110,7 +110,16 @@ void UISystem::State::OnInputEvent(InputEvent& event) {
       }
     }
   }
-  if (imgui) {
+  // A function key types no text, so its binds go before ImGui: an open overlay that wants the
+  // keyboard would otherwise swallow the key that closes it (F10 opened a menu but did not close
+  // it). Other keys reach ImGui first, so typing in a text field never fires a bind.
+  const bool function_key = event.type == Type::kKeyDown &&
+                            static_cast<u32>(event.key) >= static_cast<u32>(VirtualKey::kF1) &&
+                            static_cast<u32>(event.key) <= static_cast<u32>(VirtualKey::kF24);
+  if (function_key && !event.handled) {
+    event.handled = binds.Process(event);
+  }
+  if (imgui && !(function_key && event.handled)) {
     imgui->HandleEvent(event);
   }
   if (event.type == Type::kKeyDown && !event.handled) {

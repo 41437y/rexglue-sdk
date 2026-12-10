@@ -49,7 +49,7 @@ cbuffer constants : register(b0) {
   uint width;
   uint height;
   uint reject_extremes;
-  uint padding1;
+  uint dead_zone;
 };
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -63,6 +63,12 @@ void main(uint3 id : SV_DispatchThreadID) {
   if (reject_extremes != 0 &&
       (any(motion < 0.5 / 255.0) || any(motion > 254.5 / 255.0))) {
     motion = bias;
+  }
+  // Still is 0.5, halfway between the 8 bit codes 127 and 128: a still or nearly still pixel lands
+  // on either, by rounding, from one frame and one pixel to the next. Both mean no motion.
+  if (dead_zone != 0) {
+    float2 code = motion * 255.0;
+    motion = abs(code - 127.5) < 0.75 ? bias : motion;
   }
   dest[id.xy] = (motion - bias) * scale;
 }
@@ -174,7 +180,7 @@ struct [[maybe_unused]] ConversionConstants {
   u32 width;
   u32 height;
   u32 reject_extremes;
-  u32 padding;
+  u32 dead_zone;
 };
 static_assert(sizeof(ConversionConstants) == 8 * sizeof(u32));
 
@@ -1074,6 +1080,7 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
   constants.width = width;
   constants.height = height;
   constants.reject_extremes = settings.dlss_motion_reject_extremes.Get() ? 1 : 0;
+  constants.dead_zone = settings.dlss_motion_dead_zone.Get() ? 1 : 0;
 
   command_processor_.PushTransitionBarrier(motion_vectors_, motion_vectors_state_,
                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
