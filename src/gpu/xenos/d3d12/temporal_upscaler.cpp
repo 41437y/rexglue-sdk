@@ -15,6 +15,7 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 
 #include <rex/logging/log_category.h>
@@ -261,6 +262,95 @@ void TemporalUpscaler::PublishAvailability() {
 void TemporalUpscaler::OnSwap() {
   ++frame_index_;
   evaluated_this_frame_ = false;
+  WriteTraceDump();
+}
+
+void TemporalUpscaler::DumpForTrace(ID3D12Resource* scene, D3D12_RESOURCE_STATES* scene_state) {
+  if (!command_processor_.IsMemoryTraceActive()) {
+    dump_armed_ = true;
+    return;
+  }
+  if (!dump_armed_ || dump_pending_) {
+    return;
+  }
+  dump_armed_ = false;
+  ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
+  DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+  ID3D12Resource* sources[2] = {motion_vectors_, scene_state ? scene : nullptr};
+  D3D12_RESOURCE_STATES* states[2] = {&motion_vectors_state_, scene_state};
+  for (u32 i = 0; i < 2; ++i) {
+    gpu::d3d12::objects::ReleaseAndNull(dump_buffers_[i]);
+    if (!sources[i]) {
+      continue;
+    }
+    const D3D12_RESOURCE_DESC desc = sources[i]->GetDesc();
+    UINT64 size = 0;
+    device->GetCopyableFootprints(&desc, 0, 1, 0, &dump_layouts_[i], nullptr, nullptr, &size);
+    D3D12_RESOURCE_DESC buffer_desc = {};
+    buffer_desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    buffer_desc.Width = size;
+    buffer_desc.Height = 1;
+    buffer_desc.DepthOrArraySize = 1;
+    buffer_desc.MipLevels = 1;
+    buffer_desc.SampleDesc.Count = 1;
+    buffer_desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    if (FAILED(device->CreateCommittedResource(&gpu::d3d12::objects::kHeapPropertiesReadback,
+                                               D3D12_HEAP_FLAG_NONE, &buffer_desc,
+                                               D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
+                                               IID_PPV_ARGS(&dump_buffers_[i])))) {
+      continue;
+    }
+    dump_formats_[i] = desc.Format;
+    const D3D12_RESOURCE_STATES old_state = *states[i];
+    command_processor_.PushTransitionBarrier(sources[i], old_state,
+                                             D3D12_RESOURCE_STATE_COPY_SOURCE);
+    command_processor_.SubmitBarriers();
+    D3D12_TEXTURE_COPY_LOCATION dest = {};
+    dest.pResource = dump_buffers_[i];
+    dest.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+    dest.PlacedFootprint = dump_layouts_[i];
+    D3D12_TEXTURE_COPY_LOCATION source = {};
+    source.pResource = sources[i];
+    source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    command_list.D3DCopyTextureRegion(&dest, 0, 0, 0, &source, nullptr);
+    command_processor_.PushTransitionBarrier(sources[i], D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                             old_state);
+    command_processor_.SubmitBarriers();
+  }
+  dump_pending_ = true;
+  dump_submission_ = command_processor_.GetCurrentSubmission();
+}
+
+void TemporalUpscaler::WriteTraceDump() {
+  if (!dump_pending_ || command_processor_.GetCompletedSubmission() < dump_submission_) {
+    return;
+  }
+  dump_pending_ = false;
+  static const char* const kNames[2] = {"dlss_dump_motion.bin", "dlss_dump_scene.bin"};
+  for (u32 i = 0; i < 2; ++i) {
+    if (!dump_buffers_[i]) {
+      continue;
+    }
+    const D3D12_PLACED_SUBRESOURCE_FOOTPRINT& layout = dump_layouts_[i];
+    void* mapping = nullptr;
+    D3D12_RANGE read_range = {0, size_t(layout.Footprint.RowPitch) * layout.Footprint.Height};
+    if (SUCCEEDED(dump_buffers_[i]->Map(0, &read_range, &mapping))) {
+      if (FILE* file = std::fopen(kNames[i], "wb")) {
+        // Header: "DLSSDUMP", DXGI format, width, height, row pitch in bytes, then the rows.
+        const u32 header[4] = {u32(dump_formats_[i]), layout.Footprint.Width,
+                               layout.Footprint.Height, layout.Footprint.RowPitch};
+        std::fwrite("DLSSDUMP", 1, 8, file);
+        std::fwrite(header, sizeof(header), 1, file);
+        std::fwrite(mapping, 1, read_range.End, file);
+        std::fclose(file);
+        REXGPU_INFO("DLSS: wrote {} ({}x{}, format {})", kNames[i], layout.Footprint.Width,
+                    layout.Footprint.Height, u32(dump_formats_[i]));
+      }
+      D3D12_RANGE no_write = {0, 0};
+      dump_buffers_[i]->Unmap(0, &no_write);
+    }
+    gpu::d3d12::objects::ReleaseAndNull(dump_buffers_[i]);
+  }
 }
 
 void TemporalUpscaler::OnDraw(const D3D12Shader* pixel_shader) {
@@ -1001,6 +1091,7 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
                                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   motion_vectors_state_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
   command_processor_.SubmitBarriers();
+  DumpForTrace(input, input == scene_ ? &scene_state_ : nullptr);
 
   // DLSS itself, on the real command list.
   // A title may present each of its frames several times (30 frames per second over 60 swaps), so
@@ -1332,6 +1423,10 @@ void TemporalUpscaler::Shutdown() {
   ReleaseTargets();
   ReleaseCounters();
   counters_failed_ = false;
+  for (ID3D12Resource*& buffer : dump_buffers_) {
+    gpu::d3d12::objects::ReleaseAndNull(buffer);
+  }
+  dump_pending_ = false;
   gpu::d3d12::objects::ReleaseAndNull(compose_pipeline_);
   gpu::d3d12::objects::ReleaseAndNull(downsample_pipeline_);
   gpu::d3d12::objects::ReleaseAndNull(downsample_root_signature_);

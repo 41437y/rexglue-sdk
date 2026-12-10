@@ -104,6 +104,10 @@ class TemporalUpscaler {
   bool GetUpscaleOutputSize(u32 width, u32 height, u32& output_width_out,
                             u32& output_height_out) const;
   void Run(u32 depth_fetch, u32 motion_fetch);
+  // While the memory trace runs, the motion vectors DLSS gets and its input image are written to
+  // dlss_dump_motion.bin and dlss_dump_scene.bin in the working directory, once per trace.
+  void DumpForTrace(ID3D12Resource* scene, D3D12_RESOURCE_STATES* scene_state);
+  void WriteTraceDump();
 
   D3D12CommandProcessor& command_processor_;
   D3D12RenderTargetCache& render_target_cache_;
@@ -118,6 +122,12 @@ class TemporalUpscaler {
   u64 frame_index_ = 0;
   u64 last_evaluated_frame_ = 0;
   bool evaluated_ = false;
+  bool dump_armed_ = true;
+  bool dump_pending_ = false;
+  u64 dump_submission_ = 0;
+  ID3D12Resource* dump_buffers_[2] = {};
+  D3D12_PLACED_SUBRESOURCE_FOOTPRINT dump_layouts_[2] = {};
+  DXGI_FORMAT dump_formats_[2] = {};
   u32 stats_evaluations_ = 0;
   u32 stats_resets_ = 0;
   u64 stats_first_frame_ = 0;
