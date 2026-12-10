@@ -160,7 +160,8 @@ class D3D12Provider : public GraphicsProvider {
   DxcCreateInstanceProc pfn_dxcompiler_dxc_create_instance_ = nullptr;
 
   mutable std::mutex frame_generation_mutex_;
-  mutable std::unique_ptr<FfxFrameGeneration> frame_generation_;
+  // Owned; a raw pointer, as the inline constructor cannot destroy an incomplete type.
+  mutable FfxFrameGeneration* frame_generation_ = nullptr;
 
   IDXGIFactory2* dxgi_factory_ = nullptr;
   ID3D12Device* device_ = nullptr;

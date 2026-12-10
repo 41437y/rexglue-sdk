@@ -76,13 +76,14 @@ std::unique_ptr<D3D12Provider> D3D12Provider::Create(i32 adapter_index,
 FfxFrameGeneration& D3D12Provider::GetFrameGeneration() const {
   std::lock_guard lock(frame_generation_mutex_);
   if (!frame_generation_) {
-    frame_generation_ = std::make_unique<FfxFrameGeneration>(const_cast<D3D12Provider&>(*this));
+    frame_generation_ = new FfxFrameGeneration(const_cast<D3D12Provider&>(*this));
   }
   return *frame_generation_;
 }
 
 D3D12Provider::~D3D12Provider() {
-  frame_generation_.reset();
+  delete frame_generation_;
+  frame_generation_ = nullptr;
   if (graphics_analysis_ != nullptr) {
     graphics_analysis_->Release();
   }
