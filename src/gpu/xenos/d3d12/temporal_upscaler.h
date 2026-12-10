@@ -28,8 +28,14 @@ class D3D12TextureCache;
 
 /**
  * Runs NVIDIA DLSS right after the guest draw whose pixel shader the gpu.d3d12.dlss_* settings
- * name, on the image that draw wrote to its first color render target, and writes the result back
- * there, so what the title draws next (its HUD) lands on top.
+ * name, on the image that draw wrote to its first color render target.
+ *
+ * With dlss = dlaa, the result goes back into that render target, so what the title draws next
+ * (its HUD) lands on top. With dlss = upscale, the render target is left as it is and DLSS writes a
+ * larger image, at the size of the game image on screen. At the frame swap, ComposeForSwap puts
+ * that image together with the HUD: where the front buffer still equals the scene that DLSS
+ * received, the pixel comes from DLSS, elsewhere (HUD, or a later full screen effect) from the
+ * front buffer, stretched. The HUD keeps the render resolution.
  *
  * The inputs come from that draw: the textures bound to two of its fetch constants give the depth
  * and the motion vectors, which a small compute pass converts to pixels in R16G16_FLOAT. The jitter
@@ -58,16 +64,36 @@ class TemporalUpscaler {
 
   /** Called after each guest draw that went to the host, with its pixel shader (may be null). */
   void OnDraw(const D3D12Shader* pixel_shader);
-  /** Called at each guest frame swap. */
+  /** Called at each guest frame swap, before ComposeForSwap. */
   void OnSwap();
+  /**
+   * With dlss = upscale and a DLSS image from the frame just finished, writes the image to present
+   * (DLSS output with the HUD of the front buffer) and returns it, in a shader resource state, with
+   * its view and size. Returns null otherwise, and the front buffer is presented as usual.
+   */
+  ID3D12Resource* ComposeForSwap(ID3D12Resource* front_buffer,
+                                 const D3D12_SHADER_RESOURCE_VIEW_DESC& front_buffer_srv,
+                                 u32 front_buffer_width, u32 front_buffer_height,
+                                 D3D12_SHADER_RESOURCE_VIEW_DESC& srv_out, u32& width_out,
+                                 u32& height_out);
+  /** Number of jitter phases for the current output to render ratio. */
+  u32 GetJitterPhaseCount() const { return jitter_phase_count_; }
   /** Releases everything, with the GPU idle. */
   void Shutdown();
 
  private:
   bool InitializeNgx();
   bool InitializeConversionPass();
-  bool EnsureTargets(u32 width, u32 height, DXGI_FORMAT output_format);
+  bool InitializeComposePass();
+  bool EnsureTargets(u32 width, u32 height, u32 output_width, u32 output_height,
+                     DXGI_FORMAT output_format, bool upscale);
   void ReleaseTargets();
+  bool EnsureCounters();
+  void ReadCounters();
+  void ReleaseCounters();
+  /** Output size for dlss = upscale, false when no larger than the render size. */
+  bool GetUpscaleOutputSize(u32 width, u32 height, u32& output_width_out,
+                            u32& output_height_out) const;
   void Run(u32 depth_fetch, u32 motion_fetch);
 
   D3D12CommandProcessor& command_processor_;
@@ -98,7 +124,10 @@ class TemporalUpscaler {
   bool dlss_feature_failed_ = false;
   u32 feature_width_ = 0;
   u32 feature_height_ = 0;
+  u32 feature_output_width_ = 0;
+  u32 feature_output_height_ = 0;
   u32 feature_flags_ = 0;
+  u32 jitter_phase_count_ = 16;
 
   ID3D12RootSignature* conversion_root_signature_ = nullptr;
   ID3D12PipelineState* conversion_pipeline_ = nullptr;
@@ -110,6 +139,42 @@ class TemporalUpscaler {
   DXGI_FORMAT output_format_ = DXGI_FORMAT_UNKNOWN;
   u32 targets_width_ = 0;
   u32 targets_height_ = 0;
+  u32 targets_output_width_ = 0;
+  u32 targets_output_height_ = 0;
+  bool targets_upscale_ = false;
+
+  // dlss = upscale: the scene as DLSS received it, for the HUD test, and the composed image.
+  ID3D12Resource* scene_ = nullptr;
+  D3D12_RESOURCE_STATES scene_state_ = D3D12_RESOURCE_STATE_COMMON;
+  ID3D12Resource* composed_ = nullptr;
+  D3D12_RESOURCE_STATES composed_state_ = D3D12_RESOURCE_STATE_COMMON;
+  /** frame_index_ of the last upscaled DLSS image, UINT64_MAX for none. */
+  u64 upscaled_frame_ = UINT64_MAX;
+  u32 upscaled_width_ = 0;
+  u32 upscaled_height_ = 0;
+
+  bool compose_tried_ = false;
+  bool compose_ready_ = false;
+  ID3D12RootSignature* compose_root_signature_ = nullptr;
+  ID3D12PipelineState* compose_pipeline_ = nullptr;
+
+  // Pixel counts of the HUD test, read back a few frames later: they tell whether the render target
+  // and the front buffer have their red and blue in the same order, and how much is HUD.
+  static constexpr u32 kCounterSlots = 3;
+  ID3D12Resource* counters_ = nullptr;
+  D3D12_RESOURCE_STATES counters_state_ = D3D12_RESOURCE_STATE_COMMON;
+  ID3D12Resource* counters_zero_ = nullptr;
+  ID3D12Resource* counters_readback_[kCounterSlots] = {};
+  u64 counters_submission_[kCounterSlots] = {};
+  bool counters_pending_[kCounterSlots] = {};
+  bool counters_failed_ = false;
+  u32 counters_next_slot_ = 0;
+  bool swap_red_blue_ = false;
+  u64 stats_matching_ = 0;
+  u64 stats_matching_swapped_ = 0;
+  u64 stats_hud_ = 0;
+  u64 stats_sampled_ = 0;
+  u32 stats_compositions_ = 0;
 };
 
 }  // namespace rex::gpu::d3d12

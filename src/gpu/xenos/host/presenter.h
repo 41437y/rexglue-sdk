@@ -189,6 +189,16 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
    * @param refresher Callback that updates the image.
    * @return True when the callback was called and returned true.
    */
+  /**
+   * Size, in surface pixels, of the guest image on the surface at the last paint (aspect ratio,
+   * letterbox and safe area applied), or 0 by 0 before the first paint. For guest output producers
+   * that render straight at the displayed size, such as a temporal upscaler.
+   */
+  void GetGuestOutputSizeOnSurface(u32& width_out, u32& height_out) const {
+    width_out = guest_output_on_surface_width_.load(std::memory_order_relaxed);
+    height_out = guest_output_on_surface_height_.load(std::memory_order_relaxed);
+  }
+
   bool RefreshGuestOutput(
       u32 frontbuffer_width, u32 frontbuffer_height, u32 display_aspect_ratio_x,
       u32 display_aspect_ratio_y,
@@ -718,6 +728,9 @@ class REX_GPU_XENOS_API Presenter : public gpu::IPresenter {
   /** Modifiable only by the UI thread, readable by the painting thread. */
   u32 surface_width_in_paint_connection_ = 0;
   u32 surface_height_in_paint_connection_ = 0;
+  // Written while painting, read by the GPU emulation thread.
+  mutable std::atomic<u32> guest_output_on_surface_width_{0};
+  mutable std::atomic<u32> guest_output_on_surface_height_{0};
 
   /**
    * Set by the UI or guest output thread before host_->RequestPaint() when an extra paint,

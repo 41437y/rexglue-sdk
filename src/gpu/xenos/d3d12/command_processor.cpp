@@ -2028,6 +2028,16 @@ bool D3D12CommandProcessor::IsDrawExcludedFromJitter(const D3D12Shader& vertex_s
   return false;
 }
 
+void D3D12CommandProcessor::GetGuestOutputSizeOnSurface(u32& width_out, u32& height_out) const {
+  width_out = 0;
+  height_out = 0;
+  if (graphics_system_) {
+    if (const gpu::Presenter* presenter = graphics_system_->GetHostPresenter()) {
+      presenter->GetGuestOutputSizeOnSurface(width_out, height_out);
+    }
+  }
+}
+
 void D3D12CommandProcessor::AdvanceTemporalJitter() {
   const f32 fixed_x = f32(GetD3D12Settings().temporal_jitter_fixed_x.Get());
   const f32 fixed_y = f32(GetD3D12Settings().temporal_jitter_fixed_y.Get());
@@ -2043,10 +2053,10 @@ void D3D12CommandProcessor::AdvanceTemporalJitter() {
     temporal_jitter_index_ = 0;
     return;
   }
-  // 16 phases cover the pixel well for 1:1 and up to 2x per axis upscaling. Index 0 of the Halton
-  // sequence is 0 for every base, so start at 1.
-  constexpr u32 kPhaseCount = 16;
-  temporal_jitter_index_ = (temporal_jitter_index_ % kPhaseCount) + 1;
+  // 16 phases cover the pixel well for 1:1; DLSS upscaling asks for more (8 per output pixel of
+  // each render pixel). Index 0 of the Halton sequence is 0 for every base, so start at 1.
+  const u32 phase_count = temporal_upscaler_ ? temporal_upscaler_->GetJitterPhaseCount() : 16;
+  temporal_jitter_index_ = (temporal_jitter_index_ % phase_count) + 1;
   temporal_jitter_[0] = HaltonSequence(temporal_jitter_index_, 2) - 0.5f;
   temporal_jitter_[1] = HaltonSequence(temporal_jitter_index_, 3) - 0.5f;
 }
@@ -2139,6 +2149,21 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
           "unscaled ({}x{}). This title may be presenting from an unscaled "
           "resolve path.",
           guest_output_width, guest_output_height);
+    }
+  }
+
+  if (temporal_upscaler_) {
+    // dlss = upscale: present the DLSS image, at the size of the game image on screen, with the
+    // HUD of the front buffer.
+    D3D12_SHADER_RESOURCE_VIEW_DESC composed_srv_desc;
+    u32 composed_width, composed_height;
+    if (ID3D12Resource* composed = temporal_upscaler_->ComposeForSwap(
+            swap_texture_resource, swap_texture_srv_desc, guest_output_width,
+            guest_output_height, composed_srv_desc, composed_width, composed_height)) {
+      swap_texture_resource = composed;
+      swap_texture_srv_desc = composed_srv_desc;
+      guest_output_width = composed_width;
+      guest_output_height = composed_height;
     }
   }
 

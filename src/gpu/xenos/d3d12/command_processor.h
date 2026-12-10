@@ -60,6 +60,8 @@ class D3D12CommandProcessor : public CommandProcessor {
    * (DeferredCommandList::ExecuteCallback), which may have changed any of them.
    */
   void InvalidateCommandListStateAfterCallback();
+  /** Size of the guest image on the presenter surface at the last paint, 0 by 0 if unknown. */
+  void GetGuestOutputSizeOnSurface(u32& width_out, u32& height_out) const;
   /** Waits until the GPU has finished the submissions before the current one. */
   void AwaitPreviousSubmissions() { CheckSubmissionFence(submission_current_ - 1); }
 

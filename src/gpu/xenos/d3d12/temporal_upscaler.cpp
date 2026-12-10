@@ -11,6 +11,7 @@
 
 #include "gpu/xenos/d3d12/temporal_upscaler.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
@@ -59,6 +60,80 @@ void main(uint3 id : SV_DispatchThreadID) {
   dest[id.xy] = (motion - bias) * scale;
 }
 )";
+
+/**
+ * dlss = upscale: the image to present, from the DLSS output and the front buffer. A front buffer
+ * pixel that still equals the scene DLSS received is scene, any other is HUD (or a later full
+ * screen effect) and is taken from the front buffer, stretched bilinearly. Comparing with the
+ * scene in both red and blue orders keeps the test right before the order is known; the counts
+ * tell which order the front buffer has.
+ */
+constexpr char kComposeShaderSource[] = R"(
+Texture2D<float4> front_buffer : register(t0);
+Texture2D<float4> scene : register(t1);
+Texture2D<float4> upscaled : register(t2);
+RWTexture2D<float4> dest : register(u0);
+RWByteAddressBuffer counters : register(u1);
+cbuffer constants : register(b0) {
+  uint2 output_size;
+  uint2 render_size;
+  float threshold;
+  uint swap_red_blue;
+  uint count;
+  uint padding;
+};
+float Difference(float3 a, float3 b) {
+  float3 d = abs(a - b);
+  return max(d.x, max(d.y, d.z));
+}
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+  if (id.x >= output_size.x || id.y >= output_size.y) {
+    return;
+  }
+  float2 position =
+      (float2(id.xy) + 0.5) * float2(render_size) / float2(output_size) - 0.5;
+  int2 base = int2(floor(position));
+  float2 weight = position - float2(base);
+  float4 front = float4(0.0, 0.0, 0.0, 0.0);
+  float hud = 0.0;
+  [unroll] for (uint i = 0; i < 4; ++i) {
+    int2 offset = int2(i & 1, i >> 1);
+    int2 texel = clamp(base + offset, int2(0, 0), int2(render_size) - 1);
+    float4 f = front_buffer.Load(int3(texel, 0));
+    float3 s = scene.Load(int3(texel, 0)).rgb;
+    float same = Difference(f.rgb, s);
+    float swapped = Difference(f.rgb, s.bgr);
+    float w = (offset.x != 0 ? weight.x : 1.0 - weight.x) *
+              (offset.y != 0 ? weight.y : 1.0 - weight.y);
+    front += f * w;
+    hud += (min(same, swapped) > threshold ? 1.0 : 0.0) * w;
+    if (i == 0 && count != 0 && ((id.x | id.y) & 7) == 0) {
+      counters.InterlockedAdd(0, same <= threshold ? 1u : 0u);
+      counters.InterlockedAdd(4, swapped <= threshold ? 1u : 0u);
+      counters.InterlockedAdd(8, min(same, swapped) > threshold ? 1u : 0u);
+      counters.InterlockedAdd(12, 1u);
+    }
+  }
+  float4 dlss = upscaled.Load(int3(id.xy, 0));
+  if (swap_red_blue != 0) {
+    dlss = dlss.bgra;
+  }
+  dest[id.xy] = lerp(dlss, front, saturate(hud));
+}
+)";
+
+struct [[maybe_unused]] ComposeConstants {
+  u32 output_size[2];
+  u32 render_size[2];
+  f32 threshold;
+  u32 swap_red_blue;
+  u32 count;
+  u32 padding;
+};
+static_assert(sizeof(ComposeConstants) == 8 * sizeof(u32));
+
+constexpr DXGI_FORMAT kComposedFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
 
 [[maybe_unused]] constexpr u64 kMaxSwapsBetweenEvaluations = 4;
 
@@ -280,6 +355,99 @@ bool TemporalUpscaler::InitializeConversionPass() {
   return conversion_ready_;
 }
 
+bool TemporalUpscaler::InitializeComposePass() {
+  if (compose_tried_) {
+    return compose_ready_;
+  }
+  compose_tried_ = true;
+  ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
+  HMODULE compiler = LoadLibraryW(L"d3dcompiler_47.dll");
+  if (!compiler) {
+    REXGPU_ERROR("DLSS: d3dcompiler_47.dll is missing, the upscaled image cannot be composed");
+    return false;
+  }
+  auto compile = reinterpret_cast<D3DCompileFunction>(
+      reinterpret_cast<void*>(GetProcAddress(compiler, "D3DCompile")));
+  ID3DBlob* code = nullptr;
+  ID3DBlob* errors = nullptr;
+  HRESULT compiled =
+      compile ? compile(kComposeShaderSource, sizeof(kComposeShaderSource) - 1, "dlss_compose",
+                        nullptr, nullptr, "main", "cs_5_0",
+                        (1 << 15) /* D3DCOMPILE_OPTIMIZATION_LEVEL3 */, 0, &code, &errors)
+              : E_FAIL;
+  if (FAILED(compiled) || !code) {
+    REXGPU_ERROR("DLSS: compiling the composition of the upscaled image failed: {}",
+                 errors ? static_cast<const char*>(errors->GetBufferPointer()) : "no D3DCompile");
+    if (errors) {
+      errors->Release();
+    }
+    if (code) {
+      code->Release();
+    }
+    FreeLibrary(compiler);
+    return false;
+  }
+  if (errors) {
+    errors->Release();
+  }
+
+  // t0 front buffer, t1 scene, t2 DLSS output, u0 composed image (one table each), u1 counters
+  // (root view), b0 constants.
+  D3D12_DESCRIPTOR_RANGE ranges[4] = {};
+  for (u32 i = 0; i < 4; ++i) {
+    ranges[i].RangeType = i < 3 ? D3D12_DESCRIPTOR_RANGE_TYPE_SRV : D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    ranges[i].NumDescriptors = 1;
+    ranges[i].BaseShaderRegister = i < 3 ? i : 0;
+    ranges[i].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+  }
+  D3D12_ROOT_PARAMETER parameters[6] = {};
+  for (u32 i = 0; i < 4; ++i) {
+    parameters[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    parameters[i].DescriptorTable.NumDescriptorRanges = 1;
+    parameters[i].DescriptorTable.pDescriptorRanges = &ranges[i];
+    parameters[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  }
+  parameters[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;
+  parameters[4].Descriptor.ShaderRegister = 1;
+  parameters[4].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  parameters[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+  parameters[5].Constants.ShaderRegister = 0;
+  parameters[5].Constants.Num32BitValues = sizeof(ComposeConstants) / sizeof(u32);
+  parameters[5].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  D3D12_ROOT_SIGNATURE_DESC root_signature_desc = {};
+  root_signature_desc.NumParameters = 6;
+  root_signature_desc.pParameters = parameters;
+  ID3DBlob* root_signature_blob = nullptr;
+  ID3DBlob* root_signature_errors = nullptr;
+  if (FAILED(D3D12SerializeRootSignature(&root_signature_desc, D3D_ROOT_SIGNATURE_VERSION_1,
+                                         &root_signature_blob, &root_signature_errors)) ||
+      FAILED(device->CreateRootSignature(0, root_signature_blob->GetBufferPointer(),
+                                         root_signature_blob->GetBufferSize(),
+                                         IID_PPV_ARGS(&compose_root_signature_)))) {
+    REXGPU_ERROR("DLSS: creating the composition root signature failed");
+  }
+  if (root_signature_blob) {
+    root_signature_blob->Release();
+  }
+  if (root_signature_errors) {
+    root_signature_errors->Release();
+  }
+  if (compose_root_signature_) {
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pipeline_desc = {};
+    pipeline_desc.pRootSignature = compose_root_signature_;
+    pipeline_desc.CS.pShaderBytecode = code->GetBufferPointer();
+    pipeline_desc.CS.BytecodeLength = code->GetBufferSize();
+    if (FAILED(device->CreateComputePipelineState(&pipeline_desc,
+                                                  IID_PPV_ARGS(&compose_pipeline_)))) {
+      REXGPU_ERROR("DLSS: creating the composition pipeline failed");
+    }
+  }
+  code->Release();
+  FreeLibrary(compiler);
+  compose_ready_ = compose_root_signature_ && compose_pipeline_;
+  return compose_ready_;
+}
+
 bool TemporalUpscaler::InitializeNgx() {
   if (ngx_tried_) {
     return ngx_ready_;
@@ -335,9 +503,11 @@ bool TemporalUpscaler::InitializeNgx() {
 #endif
 }
 
-bool TemporalUpscaler::EnsureTargets(u32 width, u32 height, DXGI_FORMAT output_format) {
+bool TemporalUpscaler::EnsureTargets(u32 width, u32 height, u32 output_width,
+                                     u32 output_height, DXGI_FORMAT output_format, bool upscale) {
   if (motion_vectors_ && output_ && targets_width_ == width && targets_height_ == height &&
-      output_format_ == output_format) {
+      targets_output_width_ == output_width && targets_output_height_ == output_height &&
+      output_format_ == output_format && targets_upscale_ == upscale) {
     return true;
   }
   ReleaseTargets();
@@ -351,28 +521,54 @@ bool TemporalUpscaler::EnsureTargets(u32 width, u32 height, DXGI_FORMAT output_f
   desc.SampleDesc.Count = 1;
   desc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
   desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  auto create = [&](ID3D12Resource*& resource, D3D12_RESOURCE_STATES& state,
+                    D3D12_RESOURCE_STATES initial_state, const wchar_t* name) -> bool {
+    state = initial_state;
+    if (FAILED(device->CreateCommittedResource(&gpu::d3d12::objects::kHeapPropertiesDefault,
+                                               D3D12_HEAP_FLAG_NONE, &desc, state, nullptr,
+                                               IID_PPV_ARGS(&resource)))) {
+      REXGPU_ERROR("DLSS: creating a {}x{} texture failed", static_cast<u64>(desc.Width),
+                   desc.Height);
+      return false;
+    }
+    resource->SetName(name);
+    return true;
+  };
   desc.Format = DXGI_FORMAT_R16G16_FLOAT;
-  motion_vectors_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-  if (FAILED(device->CreateCommittedResource(&gpu::d3d12::objects::kHeapPropertiesDefault,
-                                             D3D12_HEAP_FLAG_NONE, &desc, motion_vectors_state_,
-                                             nullptr, IID_PPV_ARGS(&motion_vectors_)))) {
-    REXGPU_ERROR("DLSS: creating the {}x{} motion vector texture failed", width, height);
+  if (!create(motion_vectors_, motion_vectors_state_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+              L"DLSS Motion Vectors")) {
     ReleaseTargets();
     return false;
   }
-  motion_vectors_->SetName(L"DLSS Motion Vectors");
+  if (upscale) {
+    desc.Format = output_format;
+    desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+    if (!create(scene_, scene_state_, D3D12_RESOURCE_STATE_COPY_DEST, L"DLSS Scene")) {
+      ReleaseTargets();
+      return false;
+    }
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    desc.Width = output_width;
+    desc.Height = output_height;
+    desc.Format = kComposedFormat;
+    if (!create(composed_, composed_state_, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                L"DLSS Composed")) {
+      ReleaseTargets();
+      return false;
+    }
+  }
+  desc.Width = output_width;
+  desc.Height = output_height;
   desc.Format = output_format;
-  output_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-  if (FAILED(device->CreateCommittedResource(&gpu::d3d12::objects::kHeapPropertiesDefault,
-                                             D3D12_HEAP_FLAG_NONE, &desc, output_state_, nullptr,
-                                             IID_PPV_ARGS(&output_)))) {
-    REXGPU_ERROR("DLSS: creating the {}x{} output texture failed", width, height);
+  if (!create(output_, output_state_, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"DLSS Output")) {
     ReleaseTargets();
     return false;
   }
-  output_->SetName(L"DLSS Output");
   targets_width_ = width;
   targets_height_ = height;
+  targets_output_width_ = output_width;
+  targets_output_height_ = output_height;
+  targets_upscale_ = upscale;
   output_format_ = output_format;
   return true;
 }
@@ -380,9 +576,132 @@ bool TemporalUpscaler::EnsureTargets(u32 width, u32 height, DXGI_FORMAT output_f
 void TemporalUpscaler::ReleaseTargets() {
   gpu::d3d12::objects::ReleaseAndNull(motion_vectors_);
   gpu::d3d12::objects::ReleaseAndNull(output_);
+  gpu::d3d12::objects::ReleaseAndNull(scene_);
+  gpu::d3d12::objects::ReleaseAndNull(composed_);
   targets_width_ = 0;
   targets_height_ = 0;
+  targets_output_width_ = 0;
+  targets_output_height_ = 0;
+  targets_upscale_ = false;
   output_format_ = DXGI_FORMAT_UNKNOWN;
+  upscaled_frame_ = UINT64_MAX;
+}
+
+bool TemporalUpscaler::GetUpscaleOutputSize(u32 width, u32 height, u32& output_width_out,
+                                            u32& output_height_out) const {
+  output_width_out = width;
+  output_height_out = height;
+  const D3D12Settings& settings = command_processor_.GetD3D12Settings();
+  if (settings.dlss.Get() != "upscale" || !width || !height) {
+    return false;
+  }
+  f64 factor = settings.dlss_output_scale.Get();
+  if (factor <= 0.0) {
+    u32 screen_width, screen_height;
+    command_processor_.GetGuestOutputSizeOnSurface(screen_width, screen_height);
+    if (!screen_width || !screen_height) {
+      return false;
+    }
+    // The image keeps the render aspect ratio; the presenter fits it on screen.
+    factor = std::min(f64(screen_width) / f64(width), f64(screen_height) / f64(height));
+  }
+  // DLSS upscales by up to 3 per axis (Ultra Performance).
+  factor = std::min(factor, 3.0);
+  if (factor < 1.05) {
+    return false;
+  }
+  output_width_out = static_cast<u32>(std::lround(f64(width) * factor));
+  output_height_out = static_cast<u32>(std::lround(f64(height) * factor));
+  return true;
+}
+
+bool TemporalUpscaler::EnsureCounters() {
+  if (counters_) {
+    return true;
+  }
+  if (counters_failed_) {
+    return false;
+  }
+  ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
+  D3D12_RESOURCE_DESC desc = {};
+  desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  desc.Width = 4 * sizeof(u32);
+  desc.Height = 1;
+  desc.DepthOrArraySize = 1;
+  desc.MipLevels = 1;
+  desc.SampleDesc.Count = 1;
+  desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  bool ok = SUCCEEDED(device->CreateCommittedResource(
+      &gpu::d3d12::objects::kHeapPropertiesDefault, D3D12_HEAP_FLAG_NONE, &desc,
+      D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&counters_)));
+  desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+  ok = ok && SUCCEEDED(device->CreateCommittedResource(
+                 &gpu::d3d12::objects::kHeapPropertiesUpload, D3D12_HEAP_FLAG_NONE, &desc,
+                 D3D12_RESOURCE_STATE_GENERIC_READ, nullptr, IID_PPV_ARGS(&counters_zero_)));
+  for (u32 i = 0; ok && i < kCounterSlots; ++i) {
+    ok = SUCCEEDED(device->CreateCommittedResource(
+        &gpu::d3d12::objects::kHeapPropertiesReadback, D3D12_HEAP_FLAG_NONE, &desc,
+        D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&counters_readback_[i])));
+    counters_pending_[i] = false;
+  }
+  void* zero_mapping = nullptr;
+  D3D12_RANGE no_read = {0, 0};
+  if (ok && SUCCEEDED(counters_zero_->Map(0, &no_read, &zero_mapping))) {
+    std::memset(zero_mapping, 0, 4 * sizeof(u32));
+    counters_zero_->Unmap(0, nullptr);
+  } else {
+    ok = false;
+  }
+  if (!ok) {
+    REXGPU_WARN("DLSS: the HUD test counters could not be created, red and blue stay as they are");
+    ReleaseCounters();
+    counters_failed_ = true;
+    return false;
+  }
+  return true;
+}
+
+void TemporalUpscaler::ReadCounters() {
+  const u64 completed = command_processor_.GetCompletedSubmission();
+  for (u32 i = 0; i < kCounterSlots; ++i) {
+    if (!counters_pending_[i] || counters_submission_[i] > completed) {
+      continue;
+    }
+    counters_pending_[i] = false;
+    D3D12_RANGE read_range = {0, 4 * sizeof(u32)};
+    void* mapping = nullptr;
+    if (FAILED(counters_readback_[i]->Map(0, &read_range, &mapping))) {
+      continue;
+    }
+    u32 counts[4];
+    std::memcpy(counts, mapping, sizeof(counts));
+    D3D12_RANGE no_write = {0, 0};
+    counters_readback_[i]->Unmap(0, &no_write);
+    stats_matching_ += counts[0];
+    stats_matching_swapped_ += counts[1];
+    stats_hud_ += counts[2];
+    stats_sampled_ += counts[3];
+    // Gray pixels match in both orders; a clear majority of one order decides.
+    if (counts[3] >= 256) {
+      if (!swap_red_blue_ && counts[1] > counts[0] * 2 + counts[3] / 16) {
+        swap_red_blue_ = true;
+        REXGPU_INFO("DLSS: the front buffer has red and blue swapped from the render target");
+      } else if (swap_red_blue_ && counts[0] > counts[1] * 2 + counts[3] / 16) {
+        swap_red_blue_ = false;
+        REXGPU_INFO("DLSS: the front buffer has red and blue in the render target order");
+      }
+    }
+  }
+}
+
+void TemporalUpscaler::ReleaseCounters() {
+  gpu::d3d12::objects::ReleaseAndNull(counters_);
+  gpu::d3d12::objects::ReleaseAndNull(counters_zero_);
+  for (u32 i = 0; i < kCounterSlots; ++i) {
+    gpu::d3d12::objects::ReleaseAndNull(counters_readback_[i]);
+    counters_pending_[i] = false;
+  }
 }
 
 void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
@@ -430,21 +749,76 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
     render_target_cache_.RequestLastDrawColorRenderTarget(0, D3D12_RESOURCE_STATE_RENDER_TARGET);
     return;
   }
+  u32 output_width, output_height;
+  const bool upscale = GetUpscaleOutputSize(width, height, output_width, output_height) &&
+                       InitializeComposePass();
+  if (!upscale) {
+    output_width = width;
+    output_height = height;
+  }
+  const f64 ratio = f64(output_width) / f64(width);
+  // DLSS asks for about 8 jitter phases per output pixel covered by a render pixel.
+  jitter_phase_count_ =
+      upscale ? std::clamp(static_cast<u32>(std::ceil(8.0 * ratio * ratio)), 16u, 72u) : 16u;
+  NVSDK_NGX_PerfQuality_Value quality = NVSDK_NGX_PerfQuality_Value_DLAA;
+  const char* quality_name = "DLAA";
+  if (upscale) {
+    if (ratio >= 2.6) {
+      quality = NVSDK_NGX_PerfQuality_Value_UltraPerformance;
+      quality_name = "Ultra Performance";
+    } else if (ratio >= 1.85) {
+      quality = NVSDK_NGX_PerfQuality_Value_MaxPerf;
+      quality_name = "Performance";
+    } else if (ratio >= 1.6) {
+      quality = NVSDK_NGX_PerfQuality_Value_Balanced;
+      quality_name = "Balanced";
+    } else {
+      quality = NVSDK_NGX_PerfQuality_Value_MaxQuality;
+      quality_name = "Quality";
+    }
+  }
   u32 flags = NVSDK_NGX_DLSS_Feature_Flags_MVLowRes | NVSDK_NGX_DLSS_Feature_Flags_AutoExposure;
   if (settings.dlss_depth_inverted.Get()) {
     flags |= NVSDK_NGX_DLSS_Feature_Flags_DepthInverted;
   }
   bool recreate = !dlss_feature_ || feature_width_ != width || feature_height_ != height ||
-                  feature_flags_ != flags;
+                  feature_output_width_ != output_width ||
+                  feature_output_height_ != output_height || feature_flags_ != flags;
   bool targets_change = targets_width_ != width || targets_height_ != height ||
-                        output_format_ != output_format;
+                        targets_output_width_ != output_width ||
+                        targets_output_height_ != output_height ||
+                        output_format_ != output_format || targets_upscale_ != upscale;
   if ((recreate && dlss_feature_) || (targets_change && motion_vectors_)) {
     // The GPU may still use the old feature or textures from the previous frame.
     command_processor_.AwaitPreviousSubmissions();
   }
-  if (!EnsureTargets(width, height, output_format)) {
+  if (!EnsureTargets(width, height, output_width, output_height, output_format, upscale)) {
     render_target_cache_.RequestLastDrawColorRenderTarget(0, D3D12_RESOURCE_STATE_RENDER_TARGET);
     return;
+  }
+
+  // dlss = upscale: DLSS reads a copy of the scene, which the HUD test needs too, and the render
+  // target goes straight back to the title.
+  ID3D12Resource* input = color;
+  if (upscale) {
+    render_target_cache_.RequestLastDrawColorRenderTarget(0, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    command_processor_.PushTransitionBarrier(scene_, scene_state_, D3D12_RESOURCE_STATE_COPY_DEST);
+    scene_state_ = D3D12_RESOURCE_STATE_COPY_DEST;
+    command_processor_.SubmitBarriers();
+    D3D12_TEXTURE_COPY_LOCATION scene_dest = {};
+    scene_dest.pResource = scene_;
+    scene_dest.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    D3D12_TEXTURE_COPY_LOCATION scene_source = {};
+    scene_source.pResource = color;
+    scene_source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    D3D12_BOX scene_box = {0, 0, 0, width, height, 1};
+    command_processor_.GetDeferredCommandList().D3DCopyTextureRegion(&scene_dest, 0, 0, 0,
+                                                                    &scene_source, &scene_box);
+    render_target_cache_.RequestLastDrawColorRenderTarget(0, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    command_processor_.PushTransitionBarrier(scene_, scene_state_,
+                                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    scene_state_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    input = scene_;
   }
 
   // Motion vectors: title encoding to pixels toward the previous frame.
@@ -538,8 +912,9 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
   }
   ID3D12Resource* motion_vectors = motion_vectors_;
   ID3D12Resource* output = output_;
-  command_list.ExecuteCallback([this, recreate, reset, flags, width, height, jitter_x, jitter_y,
-                                color, depth, motion_vectors,
+  command_list.ExecuteCallback([this, recreate, reset, flags, width, height, output_width,
+                                output_height, quality, quality_name, jitter_x, jitter_y, input,
+                                depth, motion_vectors,
                                 output](ID3D12GraphicsCommandList* d3d_command_list) {
     if (recreate) {
       if (dlss_feature_) {
@@ -549,9 +924,9 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
       NVSDK_NGX_DLSS_Create_Params create_params = {};
       create_params.Feature.InWidth = width;
       create_params.Feature.InHeight = height;
-      create_params.Feature.InTargetWidth = width;
-      create_params.Feature.InTargetHeight = height;
-      create_params.Feature.InPerfQualityValue = NVSDK_NGX_PerfQuality_Value_DLAA;
+      create_params.Feature.InTargetWidth = output_width;
+      create_params.Feature.InTargetHeight = output_height;
+      create_params.Feature.InPerfQualityValue = quality;
       create_params.InFeatureCreateFlags = static_cast<int>(flags);
       NVSDK_NGX_Result result = NGX_D3D12_CREATE_DLSS_EXT(d3d_command_list, 1, 1, &dlss_feature_,
                                                           ngx_parameters_, &create_params);
@@ -559,21 +934,28 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
         dlss_feature_ = nullptr;
         if (!dlss_feature_failed_) {
           dlss_feature_failed_ = true;
-          REXGPU_ERROR("DLSS: creating the {}x{} feature failed (0x{:08X})", width, height,
-                       static_cast<u32>(result));
+          REXGPU_ERROR("DLSS: creating the {}x{} to {}x{} feature failed (0x{:08X})", width,
+                       height, output_width, output_height, static_cast<u32>(result));
         }
         return;
       }
       feature_width_ = width;
       feature_height_ = height;
+      feature_output_width_ = output_width;
+      feature_output_height_ = output_height;
       feature_flags_ = flags;
-      REXGPU_INFO("DLSS: DLAA at {}x{}", width, height);
+      if (output_width == width && output_height == height) {
+        REXGPU_INFO("DLSS: DLAA at {}x{}", width, height);
+      } else {
+        REXGPU_INFO("DLSS: upscaling {}x{} to {}x{} ({} mode)", width, height, output_width,
+                    output_height, quality_name);
+      }
     }
     if (!dlss_feature_) {
       return;
     }
     NVSDK_NGX_D3D12_DLSS_Eval_Params eval_params = {};
-    eval_params.Feature.pInColor = color;
+    eval_params.Feature.pInColor = input;
     eval_params.Feature.pInOutput = output;
     eval_params.pInDepth = depth;
     eval_params.pInMotionVectors = motion_vectors;
@@ -593,6 +975,19 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
   });
   // NGX leaves its own root signature, pipeline and descriptor heaps bound.
   command_processor_.InvalidateCommandListStateAfterCallback();
+
+  if (upscale) {
+    // Composed with the HUD at the frame swap.
+    command_processor_.PushTransitionBarrier(output_, output_state_,
+                                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    output_state_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+    command_processor_.SubmitBarriers();
+    upscaled_frame_ = frame_index_;
+    upscaled_width_ = width;
+    upscaled_height_ = height;
+    return;
+  }
+  upscaled_frame_ = UINT64_MAX;
 
   // The result back into the render target, where the title draws its HUD next.
   command_processor_.PushTransitionBarrier(output_, output_state_,
@@ -617,6 +1012,136 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
 #endif
 }
 
+ID3D12Resource* TemporalUpscaler::ComposeForSwap(
+    ID3D12Resource* front_buffer, const D3D12_SHADER_RESOURCE_VIEW_DESC& front_buffer_srv,
+    u32 front_buffer_width, u32 front_buffer_height, D3D12_SHADER_RESOURCE_VIEW_DESC& srv_out,
+    u32& width_out, u32& height_out) {
+  // OnSwap has already counted this swap: the frame just finished is frame_index_ - 1. A title
+  // may present the same frame several times, which composes the same image again.
+  if (upscaled_frame_ == UINT64_MAX || !front_buffer || !composed_ || !scene_ || !output_ ||
+      frame_index_ - upscaled_frame_ > kMaxSwapsBetweenEvaluations ||
+      command_processor_.GetD3D12Settings().dlss.Get() != "upscale" || !compose_ready_) {
+    return nullptr;
+  }
+  if (front_buffer_width != upscaled_width_ || front_buffer_height != upscaled_height_) {
+    static bool size_warned = false;
+    if (!size_warned) {
+      size_warned = true;
+      REXGPU_WARN("DLSS: the front buffer ({}x{}) is not the size of the scene DLSS upscaled "
+                  "({}x{}), it is presented without DLSS",
+                  front_buffer_width, front_buffer_height, upscaled_width_, upscaled_height_);
+    }
+    return nullptr;
+  }
+  if (!EnsureCounters()) {
+    return nullptr;
+  }
+  ReadCounters();
+
+  gpu::d3d12::objects::DescriptorCPUGPUHandlePair descriptors[4];
+  if (!command_processor_.RequestOneUseSingleViewDescriptors(4, descriptors)) {
+    return nullptr;
+  }
+  ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
+  device->CreateShaderResourceView(front_buffer, &front_buffer_srv, descriptors[0].first);
+  D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc = {};
+  srv_desc.Format = output_format_;
+  srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  srv_desc.Texture2D.MipLevels = 1;
+  device->CreateShaderResourceView(scene_, &srv_desc, descriptors[1].first);
+  device->CreateShaderResourceView(output_, &srv_desc, descriptors[2].first);
+  D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc = {};
+  uav_desc.Format = kComposedFormat;
+  uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+  device->CreateUnorderedAccessView(composed_, nullptr, &uav_desc, descriptors[3].first);
+
+  DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+  // A buffer returns to the common state at the end of each submission, and each swap ends one.
+  counters_state_ = D3D12_RESOURCE_STATE_COMMON;
+  const u32 slot = counters_next_slot_;
+  const bool count = !counters_pending_[slot];
+  if (count) {
+    command_processor_.PushTransitionBarrier(counters_, counters_state_,
+                                             D3D12_RESOURCE_STATE_COPY_DEST);
+    counters_state_ = D3D12_RESOURCE_STATE_COPY_DEST;
+    command_processor_.SubmitBarriers();
+    command_list.D3DCopyBufferRegion(counters_, 0, counters_zero_, 0, 4 * sizeof(u32));
+  }
+  command_processor_.PushTransitionBarrier(counters_, counters_state_,
+                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  counters_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+  command_processor_.PushTransitionBarrier(scene_, scene_state_,
+                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  scene_state_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  command_processor_.PushTransitionBarrier(output_, output_state_,
+                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  output_state_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+  command_processor_.PushTransitionBarrier(composed_, composed_state_,
+                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  composed_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+
+  ComposeConstants constants = {};
+  constants.output_size[0] = targets_output_width_;
+  constants.output_size[1] = targets_output_height_;
+  constants.render_size[0] = upscaled_width_;
+  constants.render_size[1] = upscaled_height_;
+  constants.threshold = f32(command_processor_.GetD3D12Settings().dlss_hud_threshold.Get());
+  constants.swap_red_blue = swap_red_blue_ ? 1 : 0;
+  constants.count = count ? 1 : 0;
+  command_list.D3DSetComputeRootSignature(compose_root_signature_);
+  for (u32 i = 0; i < 4; ++i) {
+    command_list.D3DSetComputeRootDescriptorTable(i, descriptors[i].second);
+  }
+  command_list.D3DSetComputeRootUnorderedAccessView(4, counters_->GetGPUVirtualAddress());
+  command_list.D3DSetComputeRoot32BitConstants(5, sizeof(constants) / sizeof(u32), &constants, 0);
+  command_processor_.SetExternalPipeline(compose_pipeline_);
+  command_processor_.SubmitBarriers();
+  command_list.D3DDispatch((targets_output_width_ + 7) / 8, (targets_output_height_ + 7) / 8, 1);
+
+  command_processor_.PushTransitionBarrier(composed_, composed_state_,
+                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                                               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+  composed_state_ = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE |
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+  if (count) {
+    command_processor_.PushTransitionBarrier(counters_, counters_state_,
+                                             D3D12_RESOURCE_STATE_COPY_SOURCE);
+    counters_state_ = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    command_processor_.SubmitBarriers();
+    command_list.D3DCopyBufferRegion(counters_readback_[slot], 0, counters_, 0, 4 * sizeof(u32));
+    counters_pending_[slot] = true;
+    counters_submission_[slot] = command_processor_.GetCurrentSubmission();
+    counters_next_slot_ = (slot + 1) % kCounterSlots;
+  }
+  command_processor_.SubmitBarriers();
+
+  if (++stats_compositions_ >= 600) {
+    stats_compositions_ = 0;
+    if (stats_sampled_) {
+      REXGPU_INFO("DLSS: {:.1f}% of the image kept from the title (HUD or effects), red and blue "
+                  "{}, scene matching {:.1f}% as is and {:.1f}% swapped",
+                  100.0 * f64(stats_hud_) / f64(stats_sampled_),
+                  swap_red_blue_ ? "swapped" : "as is",
+                  100.0 * f64(stats_matching_) / f64(stats_sampled_),
+                  100.0 * f64(stats_matching_swapped_) / f64(stats_sampled_));
+    }
+    stats_matching_ = 0;
+    stats_matching_swapped_ = 0;
+    stats_hud_ = 0;
+    stats_sampled_ = 0;
+  }
+
+  srv_out = {};
+  srv_out.Format = kComposedFormat;
+  srv_out.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  srv_out.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  srv_out.Texture2D.MipLevels = 1;
+  width_out = targets_output_width_;
+  height_out = targets_output_height_;
+  return composed_;
+}
+
 void TemporalUpscaler::Shutdown() {
 #if REX_GPU_HAS_DLSS
   if (dlss_feature_) {
@@ -634,6 +1159,12 @@ void TemporalUpscaler::Shutdown() {
 #endif
   ngx_tried_ = false;
   ReleaseTargets();
+  ReleaseCounters();
+  counters_failed_ = false;
+  gpu::d3d12::objects::ReleaseAndNull(compose_pipeline_);
+  gpu::d3d12::objects::ReleaseAndNull(compose_root_signature_);
+  compose_tried_ = false;
+  compose_ready_ = false;
   gpu::d3d12::objects::ReleaseAndNull(conversion_pipeline_);
   gpu::d3d12::objects::ReleaseAndNull(conversion_root_signature_);
   conversion_tried_ = false;

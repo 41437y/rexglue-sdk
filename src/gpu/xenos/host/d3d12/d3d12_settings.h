@@ -60,9 +60,18 @@ class D3D12Settings : public SettingOwner {
               "value arms one trace, 0 does nothing",
               Range{0, 100000}, kNoSave);
   REX_SETTING(std::string, dlss, "off",
-              "NVIDIA DLSS on the image of the draw named by dlss_after_pixel_shader: off, or dlaa "
-              "(anti-aliasing at the render resolution). Needs an NVIDIA RTX GPU and a build with "
-              "DLSS. Turns on temporal_jitter");
+              "NVIDIA DLSS on the image of the draw named by dlss_after_pixel_shader: off, dlaa "
+              "(anti-aliasing at the render resolution), or upscale (from the render resolution to "
+              "the size of the game image on screen, the HUD kept from the title; dlaa when the "
+              "screen is not larger). Needs an NVIDIA RTX GPU and a build with DLSS. Turns on "
+              "temporal_jitter");
+  REX_SETTING(f64, dlss_output_scale, 0.0,
+              "With dlss = upscale: output size as a factor of the render resolution (1 to 3), or "
+              "0 for the size of the game image on screen", Range{0.0, 3.0});
+  REX_SETTING(f64, dlss_hud_threshold, 0.012,
+              "With dlss = upscale: largest difference of a color channel (0 to 1) between the "
+              "final image and the scene that DLSS received for a pixel to count as scene, not HUD",
+              Range{0.0, 1.0});
   REX_SETTING(std::string, dlss_status, "",
               "Written by the driver, for menus: available, needs_driver (DLSS needs a newer "
               "NVIDIA driver), not_installed (nvngx_dlss.dll is not next to the executable), "

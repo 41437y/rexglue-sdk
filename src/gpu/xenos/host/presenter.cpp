@@ -453,6 +453,8 @@ Presenter::GuestOutputPaintFlow Presenter::GetGuestOutputPaintFlow(
                          config.GetAllowOverscanCutoff(), driver_.present_letterbox.Get());
   u32 output_width = rect.width;
   u32 output_height = rect.height;
+  guest_output_on_surface_width_.store(rect.width, std::memory_order_relaxed);
+  guest_output_on_surface_height_.store(rect.height, std::memory_order_relaxed);
   flow.output_x = rect.x;
   flow.output_y = rect.y;
 
