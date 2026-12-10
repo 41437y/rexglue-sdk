@@ -41,6 +41,7 @@ namespace {
  */
 constexpr char kConversionShaderSource[] = R"(
 Texture2D<float4> source : register(t0);
+Texture2DArray<float> depth : register(t1);
 RWTexture2D<float2> dest : register(u0);
 cbuffer constants : register(b0) {
   float2 scale;
@@ -50,6 +51,12 @@ cbuffer constants : register(b0) {
   uint height;
   uint reject_extremes;
   uint dead_zone;
+  // From the current frame's clip space (x, y, depth, 1) to the previous frame's.
+  float4 reproject[4];
+  float saturated;  // 0: no reprojection.
+  float depth_a;    // Clip space depth = depth_a + depth_b * texture depth.
+  float depth_b;
+  float padding;
 };
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -70,7 +77,25 @@ void main(uint3 id : SV_DispatchThreadID) {
     float2 code = motion * 255.0;
     motion = abs(code - 127.5) < 0.75 ? bias : motion;
   }
-  dest[id.xy] = (motion - bias) * scale;
+  float2 result = (motion - bias) * scale;
+  // The title's vectors are cut at what the texture holds: where they are, the camera motion from
+  // the depth replaces them if it is larger the same way (moving objects keep their own).
+  if (saturated > 0.0 && length(motion - bias) >= saturated) {
+    float z = depth_a + depth_b * depth.Load(int4(id.xy, 0, 0));
+    float2 ndc = float2((float(id.x) + 0.5) / float(width) * 2.0 - 1.0,
+                        1.0 - (float(id.y) + 0.5) / float(height) * 2.0);
+    float4 previous = ndc.x * reproject[0] + ndc.y * reproject[1] + z * reproject[2] +
+                      reproject[3];
+    if (previous.w > 1.0e-6) {
+      float2 previous_pixel = float2((previous.x / previous.w + 1.0) * 0.5 * float(width),
+                                     (1.0 - previous.y / previous.w) * 0.5 * float(height));
+      float2 camera = previous_pixel - (float2(id.xy) + 0.5);
+      if (dot(camera, result) > 0.0 && dot(camera, camera) > dot(result, result)) {
+        result = camera;
+      }
+    }
+  }
+  dest[id.xy] = result;
 }
 )";
 
@@ -188,8 +213,58 @@ struct [[maybe_unused]] ConversionConstants {
   u32 height;
   u32 reject_extremes;
   u32 dead_zone;
+  f32 reproject[16];
+  f32 saturated;
+  f32 depth_a;
+  f32 depth_b;
+  f32 padding;
 };
-static_assert(sizeof(ConversionConstants) == 8 * sizeof(u32));
+static_assert(sizeof(ConversionConstants) == 28 * sizeof(u32));
+
+/** Inverse of a 4x4 matrix (row-major), false if singular. */
+bool Invert4x4(const f64* m, f64* out) {
+  f64 a[4][8];
+  for (u32 r = 0; r < 4; ++r) {
+    for (u32 c = 0; c < 4; ++c) {
+      a[r][c] = m[r * 4 + c];
+      a[r][c + 4] = r == c ? 1.0 : 0.0;
+    }
+  }
+  for (u32 c = 0; c < 4; ++c) {
+    u32 pivot = c;
+    for (u32 r = c + 1; r < 4; ++r) {
+      if (std::abs(a[r][c]) > std::abs(a[pivot][c])) {
+        pivot = r;
+      }
+    }
+    if (std::abs(a[pivot][c]) < 1.0e-12) {
+      return false;
+    }
+    if (pivot != c) {
+      for (u32 k = 0; k < 8; ++k) {
+        std::swap(a[c][k], a[pivot][k]);
+      }
+    }
+    const f64 inv = 1.0 / a[c][c];
+    for (u32 k = 0; k < 8; ++k) {
+      a[c][k] *= inv;
+    }
+    for (u32 r = 0; r < 4; ++r) {
+      if (r != c) {
+        const f64 f = a[r][c];
+        for (u32 k = 0; k < 8; ++k) {
+          a[r][k] -= f * a[c][k];
+        }
+      }
+    }
+  }
+  for (u32 r = 0; r < 4; ++r) {
+    for (u32 c = 0; c < 4; ++c) {
+      out[r * 4 + c] = a[r][c + 4];
+    }
+  }
+  return true;
+}
 
 using D3DCompileFunction = HRESULT(WINAPI*)(LPCVOID data, SIZE_T size, LPCSTR source_name,
                                             const D3D_SHADER_MACRO* defines, ID3DInclude* include,
@@ -660,7 +735,7 @@ void TemporalUpscaler::RunFrameGenerationOnly(u32 depth_fetch, u32 motion_fetch)
       return;
     }
   }
-  if (!ConvertMotionVectors(motion_source, width, height)) {
+  if (!ConvertMotionVectors(motion_source, depth, width, height)) {
     return;
   }
   const bool reset = !frame_generation_frames_ ||
@@ -778,14 +853,19 @@ bool TemporalUpscaler::InitializeConversionPass() {
     errors->Release();
   }
 
-  D3D12_DESCRIPTOR_RANGE ranges[2] = {};
+  // t0 motion vectors, u0 converted vectors, b0 constants, t1 depth (parameter 3).
+  D3D12_DESCRIPTOR_RANGE ranges[3] = {};
   ranges[0].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
   ranges[0].NumDescriptors = 1;
   ranges[0].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
   ranges[1].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
   ranges[1].NumDescriptors = 1;
   ranges[1].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
-  D3D12_ROOT_PARAMETER parameters[3] = {};
+  ranges[2].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+  ranges[2].NumDescriptors = 1;
+  ranges[2].BaseShaderRegister = 1;
+  ranges[2].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+  D3D12_ROOT_PARAMETER parameters[4] = {};
   for (u32 i = 0; i < 2; ++i) {
     parameters[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
     parameters[i].DescriptorTable.NumDescriptorRanges = 1;
@@ -796,8 +876,12 @@ bool TemporalUpscaler::InitializeConversionPass() {
   parameters[2].Constants.ShaderRegister = 0;
   parameters[2].Constants.Num32BitValues = sizeof(ConversionConstants) / sizeof(u32);
   parameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+  parameters[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+  parameters[3].DescriptorTable.NumDescriptorRanges = 1;
+  parameters[3].DescriptorTable.pDescriptorRanges = &ranges[2];
+  parameters[3].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
   D3D12_ROOT_SIGNATURE_DESC root_signature_desc = {};
-  root_signature_desc.NumParameters = 3;
+  root_signature_desc.NumParameters = 4;
   root_signature_desc.pParameters = parameters;
   ID3DBlob* root_signature_blob = nullptr;
   ID3DBlob* root_signature_errors = nullptr;
@@ -1277,13 +1361,13 @@ void TemporalUpscaler::ReleaseCounters() {
   }
 }
 
-bool TemporalUpscaler::ConvertMotionVectors(ID3D12Resource* motion_source, u32 width,
-                                            u32 height) {
+bool TemporalUpscaler::ConvertMotionVectors(ID3D12Resource* motion_source, ID3D12Resource* depth,
+                                            u32 width, u32 height) {
   // Motion vectors: title encoding to pixels toward the previous frame.
   const D3D12Settings& settings = command_processor_.GetD3D12Settings();
   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
-  gpu::d3d12::objects::DescriptorCPUGPUHandlePair descriptors[2];
-  if (!command_processor_.RequestOneUseSingleViewDescriptors(2, descriptors)) {
+  gpu::d3d12::objects::DescriptorCPUGPUHandlePair descriptors[3];
+  if (!command_processor_.RequestOneUseSingleViewDescriptors(3, descriptors)) {
     return false;
   }
   ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
@@ -1326,6 +1410,73 @@ bool TemporalUpscaler::ConvertMotionVectors(ID3D12Resource* motion_source, u32 w
   constants.reject_extremes = settings.dlss_motion_reject_extremes.Get() ? 1 : 0;
   constants.dead_zone = settings.dlss_motion_dead_zone.Get() ? 1 : 0;
 
+  // Camera motion for the vectors the title had to cut: current clip space to the previous one,
+  // inverse(current view-projection) * previous view-projection, row vectors.
+  f32 current_matrix[16], previous_matrix[16];
+  const f64 saturated = settings.dlss_motion_saturated.Get();
+  bool reproject = depth && saturated > 0.0 &&
+                   command_processor_.GetCameraViewProjection(current_matrix) &&
+                   command_processor_.GetPreviousCameraViewProjection(previous_matrix);
+  if (reproject) {
+    f64 current_d[16], inverse[16];
+    for (u32 i = 0; i < 16; ++i) {
+      current_d[i] = current_matrix[i];
+    }
+    reproject = Invert4x4(current_d, inverse);
+    if (reproject) {
+      for (u32 r = 0; r < 4; ++r) {
+        for (u32 c = 0; c < 4; ++c) {
+          f64 sum = 0.0;
+          for (u32 k = 0; k < 4; ++k) {
+            sum += inverse[r * 4 + k] * f64(previous_matrix[k * 4 + c]);
+          }
+          constants.reproject[r * 4 + c] = f32(sum);
+        }
+      }
+    }
+  }
+  D3D12_SHADER_RESOURCE_VIEW_DESC depth_srv = {};
+  depth_srv.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  depth_srv.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
+  depth_srv.Texture2DArray.MipLevels = 1;
+  depth_srv.Texture2DArray.ArraySize = 1;
+  if (reproject) {
+    switch (depth->GetDesc().Format) {
+      case DXGI_FORMAT_R32_TYPELESS:
+      case DXGI_FORMAT_R32_FLOAT:
+        depth_srv.Format = DXGI_FORMAT_R32_FLOAT;
+        break;
+      case DXGI_FORMAT_R24G8_TYPELESS:
+      case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+        depth_srv.Format = DXGI_FORMAT_R24_UNORM_X8_TYPELESS;
+        break;
+      case DXGI_FORMAT_R32G8X24_TYPELESS:
+      case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+        depth_srv.Format = DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
+        break;
+      default:
+        reproject = false;
+        if (!warned_reproject_format_) {
+          warned_reproject_format_ = true;
+          REXGPU_WARN("DLSS / frame generation: depth format {} cannot be read for the camera "
+                      "motion",
+                      u32(depth->GetDesc().Format));
+        }
+        break;
+    }
+  }
+  if (reproject) {
+    device->CreateShaderResourceView(depth, &depth_srv, descriptors[2].first);
+    constants.saturated = f32(saturated);
+    // The depth texture holds 1 - clip space depth with dlss_depth_inverted.
+    const bool inverted = settings.dlss_depth_inverted.Get();
+    constants.depth_a = inverted ? 1.0f : 0.0f;
+    constants.depth_b = inverted ? -1.0f : 1.0f;
+  } else {
+    depth_srv.Format = DXGI_FORMAT_R32_FLOAT;
+    device->CreateShaderResourceView(nullptr, &depth_srv, descriptors[2].first);
+  }
+
   command_processor_.PushTransitionBarrier(motion_vectors_, motion_vectors_state_,
                                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   motion_vectors_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -1333,6 +1484,7 @@ bool TemporalUpscaler::ConvertMotionVectors(ID3D12Resource* motion_source, u32 w
   command_list.D3DSetComputeRootDescriptorTable(0, descriptors[0].second);
   command_list.D3DSetComputeRootDescriptorTable(1, descriptors[1].second);
   command_list.D3DSetComputeRoot32BitConstants(2, sizeof(constants) / sizeof(u32), &constants, 0);
+  command_list.D3DSetComputeRootDescriptorTable(3, descriptors[2].second);
   command_processor_.SetExternalPipeline(conversion_pipeline_);
   command_processor_.SubmitBarriers();
   command_list.D3DDispatch((width + 7) / 8, (height + 7) / 8, 1);
@@ -1461,7 +1613,7 @@ void TemporalUpscaler::Run(u32 depth_fetch, u32 motion_fetch) {
 
   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
   ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
-  if (!ConvertMotionVectors(motion_source, width, height)) {
+  if (!ConvertMotionVectors(motion_source, depth, width, height)) {
     render_target_cache_.RequestLastDrawColorRenderTarget(0, D3D12_RESOURCE_STATE_RENDER_TARGET);
     return;
   }

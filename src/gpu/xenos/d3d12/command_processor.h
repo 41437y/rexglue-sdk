@@ -66,6 +66,15 @@ class D3D12CommandProcessor : public CommandProcessor {
    * View-projection matrix of this frame (4 rows, row vectors), from the draw that
    * gpu.d3d12.frame_generation_camera_vertex_shader names; false if there was none.
    */
+  /** The previous frame's view-projection, when the camera entry names where it is. */
+  bool GetPreviousCameraViewProjection(f32* matrix_out) const {
+    if (!camera_captured_this_frame_ || !camera_previous_captured_) {
+      return false;
+    }
+    std::memcpy(matrix_out, camera_previous_view_projection_,
+                sizeof(camera_previous_view_projection_));
+    return true;
+  }
   bool GetCameraViewProjection(f32* matrix_out) const {
     if (!camera_captured_this_frame_) {
       return false;
@@ -526,7 +535,16 @@ class D3D12CommandProcessor : public CommandProcessor {
   u64 jitter_exclude_generation_ = UINT64_MAX;
   std::vector<u64> jitter_exclude_hashes_;
   u64 camera_shader_generation_ = UINT64_MAX;
-  std::vector<u64> camera_shader_hashes_;
+  // frame_generation_camera_vertex_shader entries: shader hash, first constant of the current
+  // view-projection (0 for frame_generation_camera_constant), of the previous one (0 for none).
+  struct CameraShader {
+    u64 hash;
+    u32 current;
+    u32 previous;
+  };
+  std::vector<CameraShader> camera_shaders_;
+  bool camera_previous_captured_ = false;
+  f32 camera_previous_view_projection_[16] = {};
   bool camera_captured_this_frame_ = false;
   f32 camera_view_projection_[16] = {};
   u32 temporal_jitter_index_ = 0;

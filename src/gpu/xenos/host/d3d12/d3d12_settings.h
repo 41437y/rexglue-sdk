@@ -83,7 +83,15 @@ class D3D12Settings : public SettingOwner {
   REX_SETTING(std::string, frame_generation_camera_vertex_shader, "",
               "Vertex shader hash (16 hex digits) of a draw whose float constants hold the "
               "current view-projection matrix, for the camera that frame generation asks for; "
-              "several hashes separated by commas");
+              "several entries separated by commas, each HASH, HASH:CURRENT or "
+              "HASH:CURRENT:PREVIOUS with the first float constant of the current and of the "
+              "previous frame's matrix (CURRENT defaults to frame_generation_camera_constant)");
+  REX_SETTING(f64, dlss_motion_saturated, 0.0,
+              "Title motion vectors at least this far from dlss_motion_bias (in texture units) "
+              "are taken as cut at the most the texture holds: there, the camera motion computed "
+              "from the depth and the two matrices of frame_generation_camera_vertex_shader is "
+              "used when larger. 0 turns this off",
+              Range{0.0, 1.0});
   REX_SETTING(i32, frame_generation_camera_constant, 0,
               "First of the 4 float constants (rows, row vectors) of that matrix in that vertex "
               "shader, 0 for none", Range{0, 252});

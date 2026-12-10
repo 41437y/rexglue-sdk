@@ -2006,29 +2006,57 @@ void D3D12CommandProcessor::CaptureCamera(const D3D12Shader& vertex_shader) {
   const auto& setting = GetD3D12Settings().frame_generation_camera_vertex_shader;
   if (setting.GetGeneration() != camera_shader_generation_) {
     camera_shader_generation_ = setting.GetGeneration();
-    camera_shader_hashes_.clear();
-    std::string digits;
+    camera_shaders_.clear();
+    // Entries "HASH", "HASH:CURRENT" or "HASH:CURRENT:PREVIOUS", separated by commas.
+    std::string entry;
     for (char ch : setting.Get() + ",") {
-      if (std::isxdigit(static_cast<unsigned char>(ch))) {
-        digits.push_back(ch);
-      } else {
-        if (!digits.empty() && digits.size() <= 16) {
-          camera_shader_hashes_.push_back(std::strtoull(digits.c_str(), nullptr, 16));
-        }
-        digits.clear();
+      if (ch != ',' && !std::isspace(static_cast<unsigned char>(ch))) {
+        entry.push_back(ch);
+        continue;
       }
+      if (entry.empty()) {
+        continue;
+      }
+      CameraShader shader = {};
+      const size_t colon = entry.find(':');
+      const std::string hash = entry.substr(0, colon);
+      if (!hash.empty() && hash.size() <= 16 &&
+          std::all_of(hash.begin(), hash.end(),
+                      [](char c) { return std::isxdigit(static_cast<unsigned char>(c)) != 0; })) {
+        shader.hash = std::strtoull(hash.c_str(), nullptr, 16);
+        if (colon != std::string::npos) {
+          const std::string rest = entry.substr(colon + 1);
+          const size_t colon2 = rest.find(':');
+          shader.current = static_cast<u32>(std::strtoul(rest.substr(0, colon2).c_str(), nullptr, 10));
+          if (colon2 != std::string::npos) {
+            shader.previous =
+                static_cast<u32>(std::strtoul(rest.substr(colon2 + 1).c_str(), nullptr, 10));
+          }
+        }
+        camera_shaders_.push_back(shader);
+      }
+      entry.clear();
     }
   }
-  const i32 first_constant = GetD3D12Settings().frame_generation_camera_constant.Get();
-  if (camera_shader_hashes_.empty() || first_constant <= 0 ||
-      std::find(camera_shader_hashes_.begin(), camera_shader_hashes_.end(),
-                vertex_shader.GetUcodeDataHash()) == camera_shader_hashes_.end()) {
+  const u64 hash = vertex_shader.GetUcodeDataHash();
+  auto it = std::find_if(camera_shaders_.begin(), camera_shaders_.end(),
+                         [hash](const CameraShader& shader) { return shader.hash == hash; });
+  if (it == camera_shaders_.end()) {
+    return;
+  }
+  const i32 default_constant = GetD3D12Settings().frame_generation_camera_constant.Get();
+  const u32 current = it->current ? it->current : static_cast<u32>(std::max(default_constant, 0));
+  if (!current || current > 252) {
     return;
   }
   const auto& regs = *register_file_;
-  const u32 first_register = std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X) +
-                             static_cast<u32>(first_constant) * 4;
-  std::memcpy(camera_view_projection_, &regs[first_register], sizeof(camera_view_projection_));
+  const u32 base = std::to_underlying(xenos::Register::SHADER_CONSTANT_000_X);
+  std::memcpy(camera_view_projection_, &regs[base + current * 4], sizeof(camera_view_projection_));
+  camera_previous_captured_ = it->previous && it->previous <= 252;
+  if (camera_previous_captured_) {
+    std::memcpy(camera_previous_view_projection_, &regs[base + it->previous * 4],
+                sizeof(camera_previous_view_projection_));
+  }
   camera_captured_this_frame_ = true;
 }
 

@@ -126,7 +126,8 @@ class TemporalUpscaler {
                             u32& output_height_out) const;
   void Run(u32 depth_fetch, u32 motion_fetch);
   // Motion vectors from the title's texture to motion_vectors_ (R16G16_FLOAT, render pixels).
-  bool ConvertMotionVectors(ID3D12Resource* motion_source, u32 width, u32 height);
+  bool ConvertMotionVectors(ID3D12Resource* motion_source, ID3D12Resource* depth, u32 width,
+                            u32 height);
   // Copies the depth at the draw of dlss_depth_pixel_shader.
   void CaptureDepth(const D3D12Shader& pixel_shader);
   // The depth for this frame: the copy if there is one, else the texture of the trigger draw.
@@ -193,6 +194,7 @@ class TemporalUpscaler {
   bool conversion_ready_ = false;
   bool warned_inputs_ = false;
   bool warned_scene_copy_ = false;
+  bool warned_reproject_format_ = false;
   NVSDK_NGX_Parameter* ngx_parameters_ = nullptr;
   NVSDK_NGX_Handle* dlss_feature_ = nullptr;
   bool dlss_feature_failed_ = false;

@@ -252,7 +252,11 @@ bool FfxFrameGeneration::EnsureContext(u32 render_width, u32 render_height) {
   backend.device = provider_.GetDevice();
   create.header.pNext = &version.header;
   version.header.pNext = &backend.header;
-  create.flags = 0;  // Depth 0 near, 1 far; motion vectors at render resolution, without jitter.
+  // Motion vectors at render resolution, without jitter; depth 0 near and 1 far, or the other way
+  // with dlss_depth_inverted.
+  create.flags = provider_.GetSettings().dlss_depth_inverted.Get()
+                     ? FFX_FRAMEGENERATION_ENABLE_DEPTH_INVERTED
+                     : 0u;
   create.displaySize = {display_width_, display_height_};
   create.maxRenderSize = {std::max(render_width, display_width_),
                           std::max(render_height, display_height_)};
