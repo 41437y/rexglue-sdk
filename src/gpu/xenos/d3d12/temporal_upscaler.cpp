@@ -335,7 +335,8 @@ void TemporalUpscaler::WriteTraceDump() {
     void* mapping = nullptr;
     D3D12_RANGE read_range = {0, size_t(layout.Footprint.RowPitch) * layout.Footprint.Height};
     if (SUCCEEDED(dump_buffers_[i]->Map(0, &read_range, &mapping))) {
-      if (FILE* file = std::fopen(kNames[i], "wb")) {
+      FILE* file = nullptr;
+      if (fopen_s(&file, kNames[i], "wb") == 0 && file) {
         // Header: "DLSSDUMP", DXGI format, width, height, row pitch in bytes, then the rows.
         const u32 header[4] = {u32(dump_formats_[i]), layout.Footprint.Width,
                                layout.Footprint.Height, layout.Footprint.RowPitch};
